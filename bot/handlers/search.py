@@ -1,0 +1,429 @@
+"""Search handlers: /v command, /sgenXXXXXX, pagination callback."""
+import asyncio
+import hashlib
+import logging
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.constants import ParseMode
+from telegram.ext import ContextTypes
+
+from core import ViperGirlsDownloader
+from core.uploader import upload_to_paste
+from ..state import search_sessions, sgen_links
+from ..utils import build_search_keyboard
+
+logger = logging.getLogger(__name__)
+
+_TELEGRAM_LIMIT = 4096
+
+
+def _build_vg_text(query, all_results, msg_page, total_msg_pages, page_offsets):
+    """Build text for msg_page using pre-computed offsets. Returns (text, end_idx)."""
+    start = page_offsets[msg_page - 1]
+    header = f"Search: {query}\nPage {msg_page}/{total_msg_pages}\n\n"
+    text = header
+    idx = start
+    while idx < len(all_results):
+        r = all_results[idx]
+        prefix = f"[{r['prefix']}] " if r.get('prefix') else ''
+        title = prefix + r['title']
+        url = r['url']
+        sgen_id = hashlib.md5(url.encode()).hexdigest()[:6]
+        sgen_links[sgen_id] = {'url': url, 'title': title}
+        entry = f"{idx + 1}. {title}\n/sgen{sgen_id}\n\n"
+        if len(text) + len(entry) > _TELEGRAM_LIMIT:
+            break
+        text += entry
+        idx += 1
+    return text.rstrip(), idx
+
+
+def _compute_offsets(all_results, query, total_msg_pages_hint=1):
+    """Compute where each message page starts in all_results."""
+    offsets = [0]
+    idx = 0
+    page = 1
+    while idx < len(all_results):
+        header = f"Search: {query}\nPage {page}/{total_msg_pages_hint}\n\n"
+        text = header
+        while idx < len(all_results):
+            r = all_results[idx]
+            prefix = f"[{r['prefix']}] " if r.get('prefix') else ''
+            title = prefix + r['title']
+            url = r['url']
+            sgen_id = hashlib.md5(url.encode()).hexdigest()[:6]
+            entry = f"{idx + 1}. {title}\n/sgen{sgen_id}\n\n"
+            if len(text) + len(entry) > _TELEGRAM_LIMIT:
+                break
+            text += entry
+            idx += 1
+        if idx < len(all_results):
+            offsets.append(idx)
+            page += 1
+    return offsets
+
+
+async def _vg_fetch_next_api_page(sess):
+    """Fetch one more API page and append to session results. No-op if nothing more."""
+    if not sess.get('has_more', False) or sess.get('fetching', False):
+        return
+    sess['fetching'] = True
+    try:
+        next_api = sess['next_api_page']
+        downloader = ViperGirlsDownloader()
+        new_results, total_pages_new, _ = await asyncio.to_thread(
+            downloader.search_forum_page, sess['searchid'], next_api, sess['per_page']
+        )
+        sess['next_api_page'] = next_api + 1
+        if total_pages_new > sess['api_total_pages']:
+            sess['api_total_pages'] = total_pages_new
+        if not new_results or next_api >= sess['api_total_pages']:
+            sess['has_more'] = False
+        sess['results'].extend(new_results)
+        offsets = _compute_offsets(sess['results'], sess['query'])
+        # Only count confirmed pages — add +1 only if more API pages remain
+        total_msg = len(offsets) + (1 if sess['has_more'] and new_results else 0)
+        sess['page_offsets'] = offsets
+        sess['total_msg_pages'] = max(1, total_msg)
+    except Exception as e:
+        logger.warning(f"VG prefetch error: {e}")
+    finally:
+        sess['fetching'] = False
+
+
+def _vg_prefetch(sess):
+    """Fire-and-forget: fetch next API page in background."""
+    if sess.get('has_more') and not sess.get('fetching'):
+        asyncio.ensure_future(_vg_fetch_next_api_page(sess))
+
+
+async def _vg_ensure_results(sess, up_to_msg_page: int):
+    """Block until we have enough results to cover up_to_msg_page."""
+    while sess.get('has_more', False):
+        offsets = sess.get('page_offsets', [0])
+        if len(offsets) > up_to_msg_page:
+            break
+        # Wait if a prefetch is already running
+        if sess.get('fetching'):
+            while sess.get('fetching'):
+                await asyncio.sleep(0.05)
+            continue
+        await _vg_fetch_next_api_page(sess)
+
+
+async def search_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query_text = ' '.join(context.args).strip() if context.args else ''
+    if not query_text:
+        await update.message.reply_text("Usage: /v <query>\nExample: /v blake blossom")
+        return
+
+    msg = await update.message.reply_text(f"Searching: {query_text}...")
+    try:
+        downloader = ViperGirlsDownloader()
+        results, searchid, total_pages, per_page = await asyncio.to_thread(
+            downloader.search_forum, query_text, 304
+        )
+        if not results:
+            await msg.edit_text(f"No results for: {query_text}")
+            return
+
+        # Fetch all remaining API pages upfront
+        all_results = list(results)
+        for api_page in range(2, total_pages + 1):
+            try:
+                more, _, _ = await asyncio.to_thread(
+                    downloader.search_forum_page, searchid, api_page, per_page
+                )
+                if more:
+                    all_results.extend(more)
+            except Exception:
+                break
+
+        search_key = hashlib.md5(query_text.encode()).hexdigest()[:8]
+        offsets = _compute_offsets(all_results, query_text)
+
+        sess = {
+            'query': query_text, 'searchid': searchid,
+            'api_total_pages': total_pages, 'per_page': per_page,
+            'next_api_page': total_pages + 1, 'has_more': False, 'fetching': False,
+            'results': all_results,
+            'page_offsets': offsets,
+            'total_msg_pages': max(1, len(offsets)),
+        }
+        search_sessions[search_key] = sess
+        text, _ = _build_vg_text(query_text, all_results, 1, sess['total_msg_pages'], offsets)
+        keyboard = build_search_keyboard(search_key, 1, sess['total_msg_pages'])
+        await msg.edit_text(text, reply_markup=keyboard, disable_web_page_preview=True)
+    except Exception as e:
+        logger.error(f"Search error: {e}")
+        await msg.edit_text(f"Search failed: {e}")
+
+
+async def handle_search_page(query, search_key: str, page: int):
+    if search_key not in search_sessions:
+        await query.answer("Session expired, run /v again")
+        return
+    sess = search_sessions[search_key]
+    try:
+        await _vg_ensure_results(sess, page)
+        offsets = sess['page_offsets']
+        if page - 1 >= len(offsets):
+            await query.answer("No results on this page")
+            return
+        text, _ = _build_vg_text(sess['query'], sess['results'], page, sess['total_msg_pages'], offsets)
+        keyboard = build_search_keyboard(search_key, page, sess['total_msg_pages'])
+        await query.edit_message_text(text, reply_markup=keyboard, disable_web_page_preview=True)
+        # Prefetch next API page in background
+        _vg_prefetch(sess)
+    except Exception as e:
+        logger.error(f"Search page error: {e}")
+        await query.answer(f"Error: {str(e)[:50]}")
+
+
+async def handle_sgen_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    sgen_id = update.message.text.strip().replace('/sgen', '')
+    if sgen_id not in sgen_links:
+        await update.message.reply_text("Invalid or expired sgen ID. Run /v again.")
+        return
+
+    entry = sgen_links[sgen_id]
+    thread_url = entry['url']
+    thread_title = entry['title']
+    msg = await update.message.reply_text("Fetching thread...")
+
+    try:
+        downloader = ViperGirlsDownloader()
+        pages_data, _ = await asyncio.to_thread(downloader.scrape_thread, thread_url, None, None)
+
+        if not pages_data:
+            await msg.edit_text("No image posts found in this thread.")
+            return
+
+        all_links = [l for pd in pages_data for post in pd['posts'] for l in post['links']]
+        total = len(all_links)
+        await msg.edit_text(f"Extracting {total} images...")
+
+        url_results = {}
+        completed = 0
+        with ThreadPoolExecutor(max_workers=15) as ex:
+            fmap = {ex.submit(downloader.extractor.extract_direct_url, l): i for i, l in enumerate(all_links)}
+            for fut in as_completed(fmap):
+                i = fmap[fut]
+                completed += 1
+                try:
+                    u = fut.result()
+                    if u:
+                        url_results[i] = u
+                except Exception:
+                    pass
+                if completed % 20 == 0 or completed == total:
+                    try:
+                        await msg.edit_text(f"Extracting: {completed}/{total}")
+                    except Exception:
+                        pass
+
+        direct_urls = [url_results[i] for i in sorted(url_results)]
+        if not direct_urls:
+            await msg.edit_text("Could not extract any direct URLs.")
+            return
+
+        await msg.edit_text(f"Uploading {len(direct_urls)} URLs...")
+        content = "\n".join(direct_urls)
+        result = await upload_to_paste(content, expiry_days=1, service="pb")
+        if not result['success']:
+            result = await upload_to_paste(content, expiry_days=1, service="shz")
+
+        if result['success']:
+            await msg.edit_text(
+                f"`{thread_title}`\n\nImages: {len(direct_urls)}/{total}\nExpires: 24h\n\nLink: `{result['url']}`",
+                parse_mode=ParseMode.MARKDOWN
+            )
+        else:
+            await msg.edit_text(f"Upload failed: {result.get('error')}")
+    except Exception as e:
+        logger.error(f"sgen error: {e}")
+        await msg.edit_text(f"Error: {e}")
+
+
+# ------------------------------------------------------------------ #
+#  adultphotosets.best search  (/a command)
+# ------------------------------------------------------------------ #
+
+from core.scraper import AdultPhotoSetsScraper
+from ..state import aps_search_sessions, aps_links
+
+
+def _aps_scraper_for_session(sess):
+    """Return (or create) a cached scraper on the session."""
+    if 'scraper' not in sess:
+        sess['scraper'] = AdultPhotoSetsScraper()
+    return sess['scraper']
+
+
+async def _aps_get_page(sess, page):
+    """Return cached results for page, fetching if needed."""
+    cache = sess.setdefault('cache', {})
+    if page not in cache:
+        scraper = _aps_scraper_for_session(sess)
+        results, total_pages = await asyncio.to_thread(scraper.search, sess['query'], page)
+        cache[page] = results
+        if total_pages > sess['total_pages']:
+            sess['total_pages'] = total_pages
+    return cache[page]
+
+
+def _aps_prefetch(sess, page):
+    """Fire-and-forget background prefetch of the next page."""
+    async def _fetch():
+        try:
+            await _aps_get_page(sess, page)
+        except Exception:
+            pass
+    asyncio.ensure_future(_fetch())
+
+
+async def aps_search_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query_text = ' '.join(context.args).strip() if context.args else ''
+    if not query_text:
+        await update.message.reply_text("Usage: /a <query>\nExample: /a blake blossom")
+        return
+
+    msg = await update.message.reply_text(f"Searching APS: {query_text}...")
+    try:
+        search_key = hashlib.md5(query_text.lower().encode()).hexdigest()[:8]
+        sess = {'query': query_text, 'total_pages': 1, 'cache': {}}
+        aps_search_sessions[search_key] = sess
+
+        results = await _aps_get_page(sess, 1)
+        if not results:
+            await msg.edit_text(f"No results for: {query_text}")
+            return
+
+        text = _build_aps_text(query_text, results, 1, sess['total_pages'])
+        keyboard = _build_aps_keyboard(search_key, 1, sess['total_pages'])
+        await msg.edit_text(text, reply_markup=keyboard, disable_web_page_preview=True)
+
+        # prefetch page 2 immediately
+        if sess['total_pages'] > 1:
+            _aps_prefetch(sess, 2)
+    except Exception as e:
+        logger.error(f"APS search error: {e}")
+        await msg.edit_text(f"Search failed: {e}")
+
+
+async def handle_aps_search_page(query, search_key: str, page: int):
+    if search_key not in aps_search_sessions:
+        await query.answer("Session expired, run /a again")
+        return
+    sess = aps_search_sessions[search_key]
+    try:
+        results = await _aps_get_page(sess, page)
+        if not results:
+            await query.answer("No results on this page")
+            return
+        text = _build_aps_text(sess['query'], results, page, sess['total_pages'])
+        keyboard = _build_aps_keyboard(search_key, page, sess['total_pages'])
+        await query.edit_message_text(text, reply_markup=keyboard, disable_web_page_preview=True)
+
+        # prefetch adjacent pages in background
+        if page + 1 <= sess['total_pages'] and page + 1 not in sess.get('cache', {}):
+            _aps_prefetch(sess, page + 1)
+        if page - 1 >= 1 and page - 1 not in sess.get('cache', {}):
+            _aps_prefetch(sess, page - 1)
+    except Exception as e:
+        logger.error(f"APS page error: {e}")
+        await query.answer(f"Error: {str(e)[:50]}")
+
+
+async def handle_aps_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle /aps<id> — fetch post links and upload."""
+    text = update.message.text.strip()
+    aps_id = text.replace('/aps', '')
+    if aps_id not in aps_links:
+        await update.message.reply_text("Invalid or expired ID. Run /a again.")
+        return
+
+    post_info = aps_links[aps_id]
+    post_url = post_info['url']
+    post_title = post_info['title']
+    msg = await update.message.reply_text("Fetching post links...")
+
+    try:
+        scraper = AdultPhotoSetsScraper()
+        links = await asyncio.to_thread(scraper.get_post_links, post_url)
+        if not links:
+            await msg.edit_text("No image links found in this post.")
+            return
+
+        total = len(links)
+        await msg.edit_text(f"Extracting {total} images...")
+
+        from core import ViperGirlsDownloader
+        downloader = ViperGirlsDownloader()
+        url_results = {}
+        completed = 0
+        with ThreadPoolExecutor(max_workers=15) as ex:
+            fmap = {ex.submit(downloader.extractor.extract_direct_url, l): i for i, l in enumerate(links)}
+            for fut in as_completed(fmap):
+                i = fmap[fut]
+                completed += 1
+                try:
+                    u = fut.result()
+                    if u:
+                        url_results[i] = u
+                except Exception:
+                    pass
+                if completed % 10 == 0 or completed == total:
+                    try:
+                        await msg.edit_text(f"Extracting: {completed}/{total}")
+                    except Exception:
+                        pass
+
+        direct_urls = [url_results[i] for i in sorted(url_results)]
+        if not direct_urls:
+            await msg.edit_text("Could not extract any direct URLs.")
+            return
+
+        await msg.edit_text(f"Uploading {len(direct_urls)} URLs...")
+        from core.uploader import upload_to_paste
+        content = "\n".join(direct_urls)
+        result = await upload_to_paste(content, expiry_days=1, service="pb")
+        if not result['success']:
+            result = await upload_to_paste(content, expiry_days=1, service="shz")
+
+        if result['success']:
+            from telegram.constants import ParseMode
+            await msg.edit_text(
+                f"`{post_title}`\n\nImages: {len(direct_urls)}/{total}\nExpires: 24h\n\nLink: `{result['url']}`",
+                parse_mode=ParseMode.MARKDOWN
+            )
+        else:
+            await msg.edit_text(f"Upload failed: {result.get('error')}")
+    except Exception as e:
+        logger.error(f"APS extract error: {e}")
+        await msg.edit_text(f"Error: {e}")
+
+
+def _build_aps_text(query, results, page, total_pages):
+    offset = (page - 1) * 10
+    lines = [f"APS Search: {query}\nPage {page}/{total_pages}\n"]
+    for idx, r in enumerate(results, offset + 1):
+        title = r['title'][:90]
+        url = r['url']
+        aps_id = hashlib.md5(url.encode()).hexdigest()[:6]
+        aps_links[aps_id] = {'url': url, 'title': r['title']}
+        cat = f" [{r['category']}]" if r.get('category') else ''
+        lines.append(f"{idx}. {title}{cat}\n/aps{aps_id}\n")
+    text = "\n".join(lines)
+    return text[:4000] + "\n..." if len(text) > 4000 else text
+
+
+def _build_aps_keyboard(search_key, page, total_pages):
+    buttons = []
+    if page > 1:
+        buttons.append(InlineKeyboardButton("◀ Prev", callback_data=f"aps_{search_key}_{page-1}"))
+    buttons.append(InlineKeyboardButton(f"{page}/{total_pages}", callback_data="noop"))
+    if page < total_pages:
+        buttons.append(InlineKeyboardButton("Next ▶", callback_data=f"aps_{search_key}_{page+1}"))
+    return InlineKeyboardMarkup([buttons]) if buttons else None

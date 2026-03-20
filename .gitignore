@@ -13,6 +13,7 @@ dist/
 cookies.txt
 *.txt
 *.json
+*.html
 images/
 !requirements.txt
 !.env.example
