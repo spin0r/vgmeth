@@ -124,6 +124,8 @@ async def search_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Usage: /v <query>\nExample: /v blake blossom")
         return
 
+    user = update.effective_user.username or update.effective_user.id
+    logger.info("[VG] search '%s' by %s", query_text, user)
     msg = await update.message.reply_text(f"Searching: {query_text}...")
     try:
         downloader = ViperGirlsDownloader()
@@ -131,11 +133,12 @@ async def search_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             downloader.search_forum, query_text, 304
         )
         if not results:
+            logger.info("[VG] no results for '%s'", query_text)
             await msg.edit_text(f"No results for: {query_text}")
             return
 
-        # Fetch all remaining API pages upfront
         all_results = list(results)
+        logger.debug("[VG] page 1/%d → %d results (searchid=%s)", total_pages, len(results), searchid)
         for api_page in range(2, total_pages + 1):
             try:
                 more, _, _ = await asyncio.to_thread(
@@ -143,12 +146,15 @@ async def search_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
                 if more:
                     all_results.extend(more)
-            except Exception:
+                    logger.debug("[VG] page %d/%d → +%d results", api_page, total_pages, len(more))
+            except Exception as e:
+                logger.warning("[VG] page %d fetch failed: %s", api_page, e)
                 break
 
         search_key = hashlib.md5(query_text.encode()).hexdigest()[:8]
         offsets = _compute_offsets(all_results, query_text)
-
+        total_msg_pages = max(1, len(offsets))
+        logger.info("[VG] '%s' → %d results, %d msg pages", query_text, len(all_results), total_msg_pages)
 
         sess = {
             'query': query_text, 'searchid': searchid,
@@ -156,14 +162,14 @@ async def search_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             'next_api_page': total_pages + 1, 'has_more': False, 'fetching': False,
             'results': all_results,
             'page_offsets': offsets,
-            'total_msg_pages': max(1, len(offsets)),
+            'total_msg_pages': total_msg_pages,
         }
         search_sessions[search_key] = sess
         text, _ = _build_vg_text(query_text, all_results, 1, sess['total_msg_pages'], offsets)
         keyboard = build_search_keyboard(search_key, 1, sess['total_msg_pages'])
         await msg.edit_text(text, reply_markup=keyboard, disable_web_page_preview=True)
     except Exception as e:
-        logger.error(f"Search error: {e}")
+        logger.error("[VG] search error for '%s': %s", query_text, e)
         await msg.edit_text(f"Search failed: {e}")
 
 
@@ -172,10 +178,11 @@ async def handle_search_page(query, search_key: str, page: int):
         await query.answer("Session expired, run /v again")
         return
     sess = search_sessions[search_key]
+    logger.debug("[VG] page nav → %d/%d (key=%s)", page, sess['total_msg_pages'], search_key)
     try:
         await asyncio.wait_for(_vg_ensure_results(sess, page), timeout=25)
     except asyncio.TimeoutError:
-        logger.warning("handle_search_page timed out fetching results")
+        logger.warning("[VG] ensure_results timed out for page %d", page)
     try:
         offsets = sess['page_offsets']
         if page - 1 >= len(offsets):
@@ -186,7 +193,7 @@ async def handle_search_page(query, search_key: str, page: int):
         await query.edit_message_text(text, reply_markup=keyboard, disable_web_page_preview=True)
         _vg_prefetch(sess)
     except Exception as e:
-        logger.error(f"Search page error: {e}")
+        logger.error("[VG] page nav error (page=%d): %s", page, e)
         try:
             await query.answer(f"Error: {str(e)[:50]}")
         except Exception:
@@ -202,6 +209,8 @@ async def handle_sgen_command(update: Update, context: ContextTypes.DEFAULT_TYPE
     entry = sgen_links[sgen_id]
     thread_url = entry['url']
     thread_title = entry['title']
+    user = update.effective_user.username or update.effective_user.id
+    logger.info("[VG] /sgen%s → '%s' by %s", sgen_id, thread_title[:60], user)
     msg = await update.message.reply_text("Fetching thread...")
 
     try:
@@ -214,6 +223,7 @@ async def handle_sgen_command(update: Update, context: ContextTypes.DEFAULT_TYPE
 
         all_links = [l for pd in pages_data for post in pd['posts'] for l in post['links']]
         total = len(all_links)
+        logger.info("[VG] thread has %d image links across %d pages", total, len(pages_data))
         await msg.edit_text(f"Extracting {total} images...")
 
         url_results = {}
@@ -236,6 +246,7 @@ async def handle_sgen_command(update: Update, context: ContextTypes.DEFAULT_TYPE
                         pass
 
         direct_urls = [url_results[i] for i in sorted(url_results)]
+        logger.info("[VG] extracted %d/%d direct URLs", len(direct_urls), total)
         if not direct_urls:
             await msg.edit_text("Could not extract any direct URLs.")
             return
@@ -244,9 +255,11 @@ async def handle_sgen_command(update: Update, context: ContextTypes.DEFAULT_TYPE
         content = "\n".join(direct_urls)
         result = await upload_to_paste(content, expiry_days=1, service="pb")
         if not result['success']:
+            logger.warning("[VG] pb upload failed, trying shz")
             result = await upload_to_paste(content, expiry_days=1, service="shz")
 
         if result['success']:
+            logger.info("[VG] uploaded → %s", result['url'])
             await msg.edit_text(
                 f"`{thread_title}`\n\nImages: {len(direct_urls)}/{total}\nExpires: 24h\n\nLink: `{result['url']}`",
                 parse_mode=ParseMode.MARKDOWN
@@ -254,7 +267,7 @@ async def handle_sgen_command(update: Update, context: ContextTypes.DEFAULT_TYPE
         else:
             await msg.edit_text(f"Upload failed: {result.get('error')}")
     except Exception as e:
-        logger.error(f"sgen error: {e}")
+        logger.error("[VG] sgen error: %s", e)
         await msg.edit_text(f"Error: {e}")
 
 
@@ -316,32 +329,27 @@ async def aps_search_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await update.message.reply_text("Usage: /a <query>\nExample: /a blake blossom")
         return
 
+    user = update.effective_user.username or update.effective_user.id
+    logger.info("[APS] search '%s' by %s", query_text, user)
     msg = await update.message.reply_text(f"Searching APS: {query_text}...")
     try:
         scraper = AdultPhotoSetsScraper()
-        # Fetch page 1 to get total_pages
-        results, total_api_pages = await asyncio.to_thread(scraper.search, query_text, 1)
-        if not results:
+        all_results = await asyncio.to_thread(scraper.search_all, query_text)
+        if not all_results:
+            logger.info("[APS] no results for '%s'", query_text)
             await msg.edit_text(f"No results for: {query_text}")
             return
 
-        all_results = list(results)
-        # Fetch all remaining API pages upfront
-        for api_page in range(2, total_api_pages + 1):
-            try:
-                more, _, = await asyncio.to_thread(scraper.search, query_text, api_page)
-                if more:
-                    all_results.extend(more)
-            except Exception:
-                break
-
         search_key = hashlib.md5(query_text.lower().encode()).hexdigest()[:8]
         offsets = _compute_aps_offsets(all_results, query_text)
+        total_msg_pages = max(1, len(offsets))
+        logger.info("[APS] '%s' → %d results, %d msg pages", query_text, len(all_results), total_msg_pages)
+
         sess = {
             'query': query_text,
             'results': all_results,
             'page_offsets': offsets,
-            'total_msg_pages': max(1, len(offsets)),
+            'total_msg_pages': total_msg_pages,
         }
         aps_search_sessions[search_key] = sess
 
@@ -349,7 +357,7 @@ async def aps_search_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
         keyboard = _build_aps_keyboard(search_key, 1, sess['total_msg_pages'])
         await msg.edit_text(text, reply_markup=keyboard, disable_web_page_preview=True)
     except Exception as e:
-        logger.error(f"APS search error: {e}")
+        logger.error("[APS] search error for '%s': %s", query_text, e)
         await msg.edit_text(f"Search failed: {e}")
 
 
@@ -358,6 +366,7 @@ async def handle_aps_search_page(query, search_key: str, page: int):
         await query.answer("Session expired, run /a again")
         return
     sess = aps_search_sessions[search_key]
+    logger.debug("[APS] page nav → %d/%d (key=%s)", page, sess['total_msg_pages'], search_key)
     try:
         offsets = sess['page_offsets']
         if page - 1 >= len(offsets):
@@ -367,7 +376,7 @@ async def handle_aps_search_page(query, search_key: str, page: int):
         keyboard = _build_aps_keyboard(search_key, page, sess['total_msg_pages'])
         await query.edit_message_text(text, reply_markup=keyboard, disable_web_page_preview=True)
     except Exception as e:
-        logger.error(f"APS page error: {e}")
+        logger.error("[APS] page nav error (page=%d): %s", page, e)
         try:
             await query.answer(f"Error: {str(e)[:50]}")
         except Exception:
@@ -385,6 +394,8 @@ async def handle_aps_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
     post_info = aps_links[aps_id]
     post_url = post_info['url']
     post_title = post_info['title']
+    user = update.effective_user.username or update.effective_user.id
+    logger.info("[APS] /aps%s → '%s' by %s", aps_id, post_title[:60], user)
     msg = await update.message.reply_text("Fetching post links...")
 
     try:
@@ -395,6 +406,7 @@ async def handle_aps_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
             return
 
         total = len(links)
+        logger.info("[APS] post has %d image host links", total)
         await msg.edit_text(f"Extracting {total} images...")
 
         from core import ViperGirlsDownloader
@@ -419,6 +431,7 @@ async def handle_aps_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
                         pass
 
         direct_urls = [url_results[i] for i in sorted(url_results)]
+        logger.info("[APS] extracted %d/%d direct URLs", len(direct_urls), total)
         if not direct_urls:
             await msg.edit_text("Could not extract any direct URLs.")
             return
@@ -428,9 +441,11 @@ async def handle_aps_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
         content = "\n".join(direct_urls)
         result = await upload_to_paste(content, expiry_days=1, service="pb")
         if not result['success']:
+            logger.warning("[APS] pb upload failed, trying shz")
             result = await upload_to_paste(content, expiry_days=1, service="shz")
 
         if result['success']:
+            logger.info("[APS] uploaded → %s", result['url'])
             from telegram.constants import ParseMode
             await msg.edit_text(
                 f"`{post_title}`\n\nImages: {len(direct_urls)}/{total}\nExpires: 24h\n\nLink: `{result['url']}`",
@@ -439,7 +454,7 @@ async def handle_aps_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
         else:
             await msg.edit_text(f"Upload failed: {result.get('error')}")
     except Exception as e:
-        logger.error(f"APS extract error: {e}")
+        logger.error("[APS] extract error: %s", e)
         await msg.edit_text(f"Error: {e}")
 
 

@@ -3,12 +3,15 @@ import re
 import math
 import time
 import os
+import logging
 import requests
 from bs4 import BeautifulSoup
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urlparse
 
 from .extractor import ImageHostExtractor, IMAGE_HOSTS
+
+logger = logging.getLogger(__name__)
 
 
 class ViperGirlsDownloader:
@@ -37,7 +40,7 @@ class ViperGirlsDownloader:
                             cookies[parts[5]] = parts[6]
             self.session.cookies.update(cookies)
         except Exception as e:
-            print(f"Warning: could not load cookies: {e}")
+            logger.warning("Cookie load failed: %s", e)
 
     def get_page(self, url):
         for attempt in range(3):
@@ -154,7 +157,7 @@ class ViperGirlsDownloader:
             r = self.session.get(f'{self.BASE_URL}/search.php', params=params, timeout=30)
             r.raise_for_status()
         except Exception as e:
-            print(f"Search failed: {e}")
+            logger.warning("[VG] search failed: %s", e)
             return [], None, 1, 50
 
         m = re.search(r'searchid=(\d+)', r.url)
@@ -172,7 +175,7 @@ class ViperGirlsDownloader:
             )
             r.raise_for_status()
         except Exception as e:
-            print(f"Search page failed: {e}")
+            logger.warning("[VG] search page %s failed: %s", page, e)
             return [], 1, per_page
         results, total_pages, pp = self._parse_search_results(r.text)
         return results, total_pages, pp
@@ -237,7 +240,7 @@ class ViperGirlsDownloader:
                     f.write(chunk)
             return True
         except Exception as e:
-            print(f"Download error: {e}")
+            logger.warning("[VG] download error %s: %s", url[:60], e)
             return False
 
 
@@ -273,6 +276,44 @@ class AdultPhotoSetsScraper:
                 if attempt < 2:
                     time.sleep(1)
         return None
+
+    def search_all(self, query):
+        """Fetch all results from search API + tag page, merged and deduped by URL."""
+        results, total_pages = self.search(query, 1)
+        all_search = list(results)
+        logger.debug("[APS] search page 1/%d → %d results", total_pages, len(results))
+        for page in range(2, total_pages + 1):
+            try:
+                more, _ = self.search(query, page)
+                if more:
+                    all_search.extend(more)
+                    logger.debug("[APS] search page %d/%d → +%d results", page, total_pages, len(more))
+            except Exception as e:
+                logger.warning("[APS] search page %d failed: %s", page, e)
+                break
+
+        try:
+            tag_results = self.get_tag_results(query)
+            logger.debug("[APS] tag page → %d results", len(tag_results))
+        except Exception as e:
+            logger.warning("[APS] tag fetch failed: %s", e)
+            tag_results = []
+
+        seen_urls = set()
+        merged = []
+        for r in all_search:
+            if r['url'] not in seen_urls:
+                seen_urls.add(r['url'])
+                merged.append(r)
+        tag_extras = 0
+        for r in tag_results:
+            if r['url'] not in seen_urls:
+                seen_urls.add(r['url'])
+                merged.append(r)
+                tag_extras += 1
+        logger.info("[APS] search_all '%s' → %d total (%d from search, +%d from tag)",
+                    query, len(merged), len(merged) - tag_extras, tag_extras)
+        return merged
 
     def search(self, query, page=1):
         """Search adultphotosets.best sorted by date desc. Returns (results, total_pages)."""
@@ -321,6 +362,49 @@ class AdultPhotoSetsScraper:
                 if nums:
                     total_pages = max(int(n) for n in nums)
         return results, total_pages
+
+    def get_tag_results(self, query):
+        """Fetch all results from the tag page for a query. Returns list of {title, url, category}."""
+        from urllib.parse import quote
+        tag_slug = quote(query.title())  # e.g. "scarlett alexis" -> "Scarlett%20Alexis"
+        base = f"{self.BASE_URL}/tags/{tag_slug}/"
+
+        def fetch_page(n):
+            url = base if n == 1 else f"{base}page/{n}/"
+            html = self._get(url)
+            if not html:
+                return [], 0
+            soup = BeautifulSoup(html, 'html.parser')
+            results = []
+            for article in soup.select('article.story'):
+                h2 = article.find('h2', class_='title')
+                link = h2.find('a') if h2 else None
+                if not link:
+                    continue
+                cat_div = article.find('div', class_='category')
+                results.append({
+                    'title': link.get_text(strip=True),
+                    'url': link['href'],
+                    'category': cat_div.get_text(strip=True) if cat_div else '',
+                })
+            # parse total pages from nav
+            total = 1
+            nav = soup.find('div', class_='navigation')
+            if nav:
+                pages_div = nav.find('div', class_='pages')
+                if pages_div:
+                    nums = re.findall(r'/page/(\d+)/', str(pages_div))
+                    if nums:
+                        total = max(int(n) for n in nums)
+            return results, total
+
+        first, total_pages = fetch_page(1)
+        all_results = list(first)
+        for page in range(2, total_pages + 1):
+            more, _ = fetch_page(page)
+            if more:
+                all_results.extend(more)
+        return all_results
 
     def get_post_links(self, post_url):
         """Extract image host links from a post page."""

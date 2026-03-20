@@ -1,5 +1,6 @@
 """Image host extractors — resolve image host page URLs to direct image URLs."""
 import re
+import logging
 import requests
 from bs4 import BeautifulSoup
 from urllib.parse import urljoin
@@ -7,6 +8,8 @@ from urllib.parse import urljoin
 from .hosts import HOST_MAP, IMAGE_HOSTS  # re-export IMAGE_HOSTS for other modules
 
 __all__ = ['ImageHostExtractor', 'IMAGE_HOSTS']
+
+logger = logging.getLogger(__name__)
 
 
 class ImageHostExtractor:
@@ -112,8 +115,14 @@ class ImageHostExtractor:
 
     def extract_vipr_im(self, url):
         try:
-            soup = self._soup(url)
-            # imagetwist module handles vipr.im too — look for img.pic first
+            headers = {
+                'Referer': 'https://vipr.im/',
+                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
+                'Accept-Language': 'en-US,en;q=0.5',
+            }
+            r = self.session.get(url, timeout=10, headers=headers)
+            r.raise_for_status()
+            soup = BeautifulSoup(r.text, 'html.parser')
             img = soup.find('img', class_='pic')
             if img and img.get('src'):
                 return img['src']
@@ -121,8 +130,13 @@ class ImageHostExtractor:
                 src = img.get('src', '')
                 if 'vipr.im' in src and any(src.lower().endswith(e) for e in ('.jpg', '.jpeg', '.png', '.gif', '.webp')):
                     return src
-            return self._og(soup)
-        except Exception:
+            og = self._og(soup)
+            if not og:
+                logger.warning("vipr.im no image found. status=%d url=%s body=%r",
+                               r.status_code, url, r.text[:200])
+            return og
+        except Exception as e:
+            logger.warning("vipr.im extract error: %s url=%s", e, url)
             return None
 
     def extract_postimg(self, url):

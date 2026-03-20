@@ -20,22 +20,23 @@ logger = logging.getLogger(__name__)
 async def error_handler(update, context):
     err = context.error
     if isinstance(err, Conflict):
-        logger.warning("Conflict: another bot instance is running. Stop it and restart.")
+        logger.warning("Telegram conflict: another bot instance running")
     elif isinstance(err, NetworkError):
-        logger.warning(f"Network error: {err}")
+        logger.warning("Network error: %s", err)
     else:
-        logger.error(f"Unhandled error: {err}", exc_info=err)
+        logger.error("Unhandled error: %s", err, exc_info=err)
 
 
 def main():
     log_level = os.getenv('LOG_LEVEL', 'INFO')
     logging.basicConfig(
-        format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+        format='%(asctime)s [%(levelname)s] %(name)s: %(message)s',
+        datefmt='%H:%M:%S',
         level=getattr(logging, log_level)
     )
-    logging.getLogger('httpx').setLevel(logging.WARNING)
-    logging.getLogger('telegram').setLevel(logging.WARNING)
-    logging.getLogger('apscheduler').setLevel(logging.WARNING)
+    # Silence noisy third-party loggers
+    for lib in ('httpx', 'telegram', 'apscheduler', 'urllib3', 'aiohttp'):
+        logging.getLogger(lib).setLevel(logging.WARNING)
 
     start_health_server(port=int(os.getenv('PORT', 10000)))
 
@@ -52,5 +53,5 @@ def main():
     app.add_handler(CallbackQueryHandler(button_callback))
     app.add_error_handler(error_handler)
 
-    logger.info("Bot starting...")
+    logger.info("Bot started (log level: %s)", log_level)
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)

@@ -15,6 +15,7 @@ cookies.txt
 *.json
 *.html
 images/
+test_*.py
 !requirements.txt
 !.env.example
 .DS_Store

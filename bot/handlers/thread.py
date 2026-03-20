@@ -31,6 +31,8 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     thread_id = generate_thread_id(url)
+    logger.info("[Thread] URL received: %s (id=%s) by %s", url[:80], thread_id, update.effective_user.username or user_id)
+
     if thread_id in stored_threads:
         await update.message.reply_text(f"Thread already stored — ID: {thread_id}")
         await show_thread_posts(update, context, thread_id, 0)
@@ -65,7 +67,7 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         pages_data, total_website_pages = await scrape_task
     except Exception as e:
-        logger.error(f"Scrape error: {e}")
+        logger.error("[Thread] scrape error: %s", e)
         await msg.edit_text(f"Error: {e}")
         user_sessions.pop(user_id, None)
         return
@@ -76,6 +78,7 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     total_posts = sum(len(p['posts']) for p in pages_data)
+    logger.info("[Thread] %s → %d posts across %d pages", thread_id, total_posts, total_website_pages)
     session.posts = pages_data
     stored_threads[thread_id] = {'url': url, 'pages': pages_data, 'total_website_pages': total_website_pages}
 
@@ -159,6 +162,8 @@ async def handle_gen_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return
 
     title = post['title'] or f"Post #{global_idx+1}"
+    user = update.effective_user.username or update.effective_user.id
+    logger.info("[Thread] /gen%s → '%s' (%d links) by %s", post_id, title[:60], post['count'], user)
     await update.message.reply_text(f"`{title}`", parse_mode=ParseMode.MARKDOWN)
     msg = await update.message.reply_text(f"Extracting {post['count']} images...")
 
@@ -201,6 +206,7 @@ async def _extract_and_upload(msg_or_query, links, downloader, context, chat_id)
                     pass
 
     direct_urls = [url_results[i] for i in sorted(url_results)]
+    logger.info("[Thread] extracted %d/%d direct URLs", len(direct_urls), total)
     if not direct_urls:
         await msg_or_query.edit_text("Could not extract any URLs.")
         return
@@ -209,9 +215,11 @@ async def _extract_and_upload(msg_or_query, links, downloader, context, chat_id)
     content = "\n".join(direct_urls)
     result = await upload_to_paste(content, expiry_days=1, service="pb")
     if not result['success']:
+        logger.warning("[Thread] pb upload failed, trying shz")
         result = await upload_to_paste(content, expiry_days=1, service="shz")
 
     if result['success']:
+        logger.info("[Thread] uploaded → %s", result['url'])
         await msg_or_query.edit_text(
             f"Done\n\nImages: {len(direct_urls)}/{total}\nExpires: 24h\n\nLink: `{result['url']}`",
             parse_mode=ParseMode.MARKDOWN
