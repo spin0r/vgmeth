@@ -39,14 +39,14 @@ def _build_vg_text(query, all_results, msg_page, total_msg_pages, page_offsets):
     return text.rstrip(), idx
 
 
-def _compute_offsets(all_results, query, total_msg_pages_hint=1):
-    """Compute where each message page starts in all_results."""
+def _compute_offsets(all_results, query):
+    """Compute where each message page starts in all_results.
+    Uses a worst-case header (page 99/99) so offsets are stable regardless of total page count."""
+    HEADER_TEMPLATE = f"Search: {query}\nPage 99/99\n\n"
     offsets = [0]
     idx = 0
-    page = 1
     while idx < len(all_results):
-        header = f"Search: {query}\nPage {page}/{total_msg_pages_hint}\n\n"
-        text = header
+        text = HEADER_TEMPLATE
         while idx < len(all_results):
             r = all_results[idx]
             prefix = f"[{r['prefix']}] " if r.get('prefix') else ''
@@ -60,7 +60,6 @@ def _compute_offsets(all_results, query, total_msg_pages_hint=1):
             idx += 1
         if idx < len(all_results):
             offsets.append(idx)
-            page += 1
     return offsets
 
 
@@ -149,6 +148,7 @@ async def search_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         search_key = hashlib.md5(query_text.encode()).hexdigest()[:8]
         offsets = _compute_offsets(all_results, query_text)
+
 
         sess = {
             'query': query_text, 'searchid': searchid,
@@ -266,33 +266,48 @@ from core.scraper import AdultPhotoSetsScraper
 from ..state import aps_search_sessions, aps_links
 
 
-def _aps_scraper_for_session(sess):
-    """Return (or create) a cached scraper on the session."""
-    if 'scraper' not in sess:
-        sess['scraper'] = AdultPhotoSetsScraper()
-    return sess['scraper']
+def _build_aps_text(query, all_results, msg_page, total_msg_pages, page_offsets):
+    """Pack as many APS entries as fit within Telegram's limit."""
+    start = page_offsets[msg_page - 1]
+    header = f"APS Search: {query}\nPage {msg_page}/{total_msg_pages}\n\n"
+    text = header
+    idx = start
+    while idx < len(all_results):
+        r = all_results[idx]
+        title = r['title']
+        url = r['url']
+        aps_id = hashlib.md5(url.encode()).hexdigest()[:6]
+        aps_links[aps_id] = {'url': url, 'title': title}
+        cat = f" [{r['category']}]" if r.get('category') else ''
+        entry = f"{idx + 1}. {title}{cat}\n/aps{aps_id}\n\n"
+        if len(text) + len(entry) > _TELEGRAM_LIMIT:
+            break
+        text += entry
+        idx += 1
+    return text.rstrip(), idx
 
 
-async def _aps_get_page(sess, page):
-    """Return cached results for page, fetching if needed."""
-    cache = sess.setdefault('cache', {})
-    if page not in cache:
-        scraper = _aps_scraper_for_session(sess)
-        results, total_pages = await asyncio.to_thread(scraper.search, sess['query'], page)
-        cache[page] = results
-        if total_pages > sess['total_pages']:
-            sess['total_pages'] = total_pages
-    return cache[page]
-
-
-def _aps_prefetch(sess, page):
-    """Fire-and-forget background prefetch of the next page."""
-    async def _fetch():
-        try:
-            await _aps_get_page(sess, page)
-        except Exception:
-            pass
-    asyncio.ensure_future(_fetch())
+def _compute_aps_offsets(all_results, query):
+    """Compute where each message page starts. Uses worst-case header for stable offsets."""
+    HEADER_TEMPLATE = f"APS Search: {query}\nPage 99/99\n\n"
+    offsets = [0]
+    idx = 0
+    while idx < len(all_results):
+        text = HEADER_TEMPLATE
+        while idx < len(all_results):
+            r = all_results[idx]
+            title = r['title']
+            url = r['url']
+            aps_id = hashlib.md5(url.encode()).hexdigest()[:6]
+            cat = f" [{r['category']}]" if r.get('category') else ''
+            entry = f"{idx + 1}. {title}{cat}\n/aps{aps_id}\n\n"
+            if len(text) + len(entry) > _TELEGRAM_LIMIT:
+                break
+            text += entry
+            idx += 1
+        if idx < len(all_results):
+            offsets.append(idx)
+    return offsets
 
 
 async def aps_search_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -303,22 +318,36 @@ async def aps_search_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     msg = await update.message.reply_text(f"Searching APS: {query_text}...")
     try:
-        search_key = hashlib.md5(query_text.lower().encode()).hexdigest()[:8]
-        sess = {'query': query_text, 'total_pages': 1, 'cache': {}}
-        aps_search_sessions[search_key] = sess
-
-        results = await _aps_get_page(sess, 1)
+        scraper = AdultPhotoSetsScraper()
+        # Fetch page 1 to get total_pages
+        results, total_api_pages = await asyncio.to_thread(scraper.search, query_text, 1)
         if not results:
             await msg.edit_text(f"No results for: {query_text}")
             return
 
-        text = _build_aps_text(query_text, results, 1, sess['total_pages'])
-        keyboard = _build_aps_keyboard(search_key, 1, sess['total_pages'])
-        await msg.edit_text(text, reply_markup=keyboard, disable_web_page_preview=True)
+        all_results = list(results)
+        # Fetch all remaining API pages upfront
+        for api_page in range(2, total_api_pages + 1):
+            try:
+                more, _, = await asyncio.to_thread(scraper.search, query_text, api_page)
+                if more:
+                    all_results.extend(more)
+            except Exception:
+                break
 
-        # prefetch page 2 immediately
-        if sess['total_pages'] > 1:
-            _aps_prefetch(sess, 2)
+        search_key = hashlib.md5(query_text.lower().encode()).hexdigest()[:8]
+        offsets = _compute_aps_offsets(all_results, query_text)
+        sess = {
+            'query': query_text,
+            'results': all_results,
+            'page_offsets': offsets,
+            'total_msg_pages': max(1, len(offsets)),
+        }
+        aps_search_sessions[search_key] = sess
+
+        text, _ = _build_aps_text(query_text, all_results, 1, sess['total_msg_pages'], offsets)
+        keyboard = _build_aps_keyboard(search_key, 1, sess['total_msg_pages'])
+        await msg.edit_text(text, reply_markup=keyboard, disable_web_page_preview=True)
     except Exception as e:
         logger.error(f"APS search error: {e}")
         await msg.edit_text(f"Search failed: {e}")
@@ -330,23 +359,13 @@ async def handle_aps_search_page(query, search_key: str, page: int):
         return
     sess = aps_search_sessions[search_key]
     try:
-        results = await asyncio.wait_for(_aps_get_page(sess, page), timeout=20)
-        if not results:
+        offsets = sess['page_offsets']
+        if page - 1 >= len(offsets):
             await query.answer("No results on this page")
             return
-        text = _build_aps_text(sess['query'], results, page, sess['total_pages'])
-        keyboard = _build_aps_keyboard(search_key, page, sess['total_pages'])
+        text, _ = _build_aps_text(sess['query'], sess['results'], page, sess['total_msg_pages'], offsets)
+        keyboard = _build_aps_keyboard(search_key, page, sess['total_msg_pages'])
         await query.edit_message_text(text, reply_markup=keyboard, disable_web_page_preview=True)
-        if page + 1 <= sess['total_pages'] and page + 1 not in sess.get('cache', {}):
-            _aps_prefetch(sess, page + 1)
-        if page - 1 >= 1 and page - 1 not in sess.get('cache', {}):
-            _aps_prefetch(sess, page - 1)
-    except asyncio.TimeoutError:
-        logger.warning(f"APS page {page} timed out")
-        try:
-            await query.answer("Timed out, try again")
-        except Exception:
-            pass
     except Exception as e:
         logger.error(f"APS page error: {e}")
         try:
@@ -422,20 +441,6 @@ async def handle_aps_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
     except Exception as e:
         logger.error(f"APS extract error: {e}")
         await msg.edit_text(f"Error: {e}")
-
-
-def _build_aps_text(query, results, page, total_pages):
-    offset = (page - 1) * 10
-    lines = [f"APS Search: {query}\nPage {page}/{total_pages}\n"]
-    for idx, r in enumerate(results, offset + 1):
-        title = r['title'][:90]
-        url = r['url']
-        aps_id = hashlib.md5(url.encode()).hexdigest()[:6]
-        aps_links[aps_id] = {'url': url, 'title': r['title']}
-        cat = f" [{r['category']}]" if r.get('category') else ''
-        lines.append(f"{idx}. {title}{cat}\n/aps{aps_id}\n")
-    text = "\n".join(lines)
-    return text[:4000] + "\n..." if len(text) > 4000 else text
 
 
 def _build_aps_keyboard(search_key, page, total_pages):
