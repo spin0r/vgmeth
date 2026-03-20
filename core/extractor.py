@@ -1,4 +1,5 @@
 """Image host extractors — resolve image host page URLs to direct image URLs."""
+import re
 import requests
 from bs4 import BeautifulSoup
 from urllib.parse import urljoin
@@ -14,7 +15,6 @@ class ImageHostExtractor:
         self.session.headers.update({
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
         })
-        # Pool size matches max_workers (15) to avoid "Connection pool is full" warnings
         adapter = requests.adapters.HTTPAdapter(pool_connections=20, pool_maxsize=20)
         self.session.mount('http://', adapter)
         self.session.mount('https://', adapter)
@@ -23,14 +23,21 @@ class ImageHostExtractor:
     #  Helpers
     # ------------------------------------------------------------------ #
 
-    def _get(self, url):
-        r = self.session.get(url, timeout=10)
+    def _get(self, url, **kwargs):
+        r = self.session.get(url, timeout=10, **kwargs)
         r.raise_for_status()
-        return BeautifulSoup(r.text, 'html.parser')
+        return r
+
+    def _soup(self, url, **kwargs):
+        return BeautifulSoup(self._get(url, **kwargs).text, 'html.parser')
 
     def _og(self, soup):
         meta = soup.find('meta', property='og:image')
         return meta['content'] if meta and meta.get('content') else None
+
+    def _clean_thumb(self, src):
+        """Strip thumbnail suffixes to get full-size URL."""
+        return re.sub(r'(\.|_)(md|th|tn|thumbnail|preview)(\.|_)', r'\1\3', src, flags=re.I)
 
     # ------------------------------------------------------------------ #
     #  Per-host extractors
@@ -38,10 +45,12 @@ class ImageHostExtractor:
 
     def extract_imx_to(self, url):
         try:
-            soup = self._get(url)
+            soup = self._soup(url)
+            # Direct image
             img = soup.find('img', id='iimg') or soup.find('img', class_='centred')
             if img and img.get('src'):
                 return img['src']
+            # Continue form (age gate)
             btn = soup.find('input', {'name': 'imgContinue'})
             if btn:
                 form = btn.find_parent('form')
@@ -53,7 +62,7 @@ class ImageHostExtractor:
                     img = soup.find('img', id='iimg') or soup.find('img', class_='centred')
                     if img and img.get('src'):
                         return img['src']
-            img = soup.find('img', {'id': 'image'})
+            img = soup.find('img', id='image')
             if img and img.get('src'):
                 return img['src']
             return self._og(soup)
@@ -62,23 +71,52 @@ class ImageHostExtractor:
 
     def extract_imagebam(self, url):
         try:
-            soup = self._get(url)
-            img = soup.find('img', {'class': 'main-image'})
-            return (img['src'] if img and img.get('src') else None) or self._og(soup)
+            # Set nsfw cookie to skip interstitial
+            self.session.cookies.set('nsfw_inter', '1', domain='www.imagebam.com')
+            soup = self._soup(url)
+            img = soup.find('img', class_='main-image')
+            if img and img.get('src'):
+                return img['src']
+            # Fallback: largest img on page
+            for candidate in soup.find_all('img'):
+                src = candidate.get('src', '')
+                if any(src.lower().endswith(e) for e in ('.jpg', '.jpeg', '.png', '.webp')):
+                    return src
+            return self._og(soup)
         except Exception:
             return None
 
     def extract_pixhost(self, url):
         try:
-            soup = self._get(url)
-            img = soup.find('img', {'id': 'image'})
-            return (img['src'] if img and img.get('src') else None) or self._og(soup)
+            soup = self._soup(url)
+            # Try pswp_items script data first (most reliable)
+            for script in soup.find_all('script'):
+                text = script.string or ''
+                if 'pswp_items' in text:
+                    urls = re.findall(r'https?://[^\s"\']+\.(?:jpg|jpeg|png|webp)', text, re.I)
+                    if urls:
+                        best = next((u for u in urls if '/thumbs/' not in u and '/show/' not in u), urls[0])
+                        if '/show/' not in best:
+                            return best
+            img = soup.find('img', id='image') or soup.find('img', id='show_image') or \
+                  soup.find('img', class_='image-center')
+            if img and img.get('src') and '/show/' not in img['src']:
+                src = img['src']
+                # Convert thumb URL to full image
+                if '/thumbs/' in src:
+                    src = src.replace('//t', '//img').replace('/thumbs/', '/images/')
+                return src
+            return self._og(soup)
         except Exception:
             return None
 
     def extract_vipr_im(self, url):
         try:
-            soup = self._get(url)
+            soup = self._soup(url)
+            # imagetwist module handles vipr.im too — look for img.pic first
+            img = soup.find('img', class_='pic')
+            if img and img.get('src'):
+                return img['src']
             for img in soup.find_all('img'):
                 src = img.get('src', '')
                 if 'vipr.im' in src and any(src.lower().endswith(e) for e in ('.jpg', '.jpeg', '.png', '.gif', '.webp')):
@@ -89,49 +127,144 @@ class ImageHostExtractor:
 
     def extract_postimg(self, url):
         try:
-            soup = self._get(url)
-            img = soup.find('img', {'id': 'main-image'}) or soup.find('img', {'class': 'main-image'})
+            soup = self._soup(url)
+            img = soup.find('img', id='main-image') or soup.find('img', class_='main-image')
             return (img['src'] if img and img.get('src') else None) or self._og(soup)
         except Exception:
             return None
 
     def extract_imgbox(self, url):
         try:
-            soup = self._get(url)
-            img = soup.find('img', {'id': 'img'})
+            # Direct image URL
+            if re.search(r'\.(jpg|jpeg|png|gif|webp)$', url, re.I):
+                return url
+            soup = self._soup(url)
+            img = soup.find('img', id='img')
             return (img['src'] if img and img.get('src') else None) or self._og(soup)
         except Exception:
             return None
 
     def extract_imagetwist(self, url):
         try:
-            soup = self._get(url)
-            img = soup.find('img', {'class': 'pic'}) or soup.find('img', {'id': 'img_obj'})
-            return (img['src'] if img and img.get('src') else None) or self._og(soup)
+            soup = self._soup(url)
+            img = soup.find('img', class_='pic') or soup.find('img', id='img_obj')
+            if img and img.get('src'):
+                return img['src']
+            # Fallback: find img whose src contains the page filename
+            parts = url.rstrip('/').split('/')
+            filename = parts[-1] if parts else ''
+            if filename:
+                candidate = soup.find('img', src=re.compile(re.escape(filename), re.I))
+                if candidate and candidate.get('src') and candidate['src'] != url:
+                    return candidate['src']
+            return self._og(soup)
         except Exception:
             return None
 
     def extract_turboimagehost(self, url):
         try:
-            soup = self._get(url)
-            img = soup.find('img', {'id': 'imageid'}) or soup.find('img', {'class': 'centred_resized'})
+            soup = self._soup(url)
+            img = soup.find('img', id='imageid') or soup.find('img', class_='centred_resized') \
+                  or soup.find('img', class_='main-image')
             return (img['src'] if img and img.get('src') else None) or self._og(soup)
         except Exception:
             return None
 
     def extract_imgur(self, url):
-        # Direct image URLs need no extraction
-        if any(url.endswith(e) for e in ('.jpg', '.jpeg', '.png', '.gif', '.webp')):
+        if re.search(r'\.(jpg|jpeg|png|gif|webp)$', url, re.I):
             return url
         try:
-            return self._og(self._get(url))
+            return self._og(self._soup(url))
+        except Exception:
+            return None
+
+    def extract_fastpic(self, url):
+        try:
+            soup = self._soup(url)
+            # /big/ images are full size
+            for img in soup.find_all('img'):
+                src = img.get('src', '')
+                if '/big/' in src:
+                    return src
+            img = soup.find('img', id='image')
+            if img and img.get('src'):
+                return img['src']
+            return self._og(soup)
+        except Exception:
+            return None
+
+    def extract_imgxxt(self, url):
+        try:
+            soup = self._soup(url)
+            link = soup.find('link', rel='image_src')
+            if link and link.get('href'):
+                return link['href']
+            meta = soup.find('meta', property='og:image')
+            if meta and meta.get('content'):
+                return meta['content']
+            img = soup.select_one('.image-viewer-container img')
+            if img and img.get('src'):
+                return img['src']
+            return self._og(soup)
+        except Exception:
+            return None
+
+    def extract_imgdrive(self, url):
+        try:
+            soup = self._soup(url)
+            # Check og:image and try to upgrade small -> big
+            og = soup.find('meta', property='og:image')
+            if og and og.get('content'):
+                thumb = og['content']
+                if '/small/' in thumb:
+                    hd = thumb.replace('/small/', '/big/')
+                    try:
+                        self._get(hd)  # verify it exists
+                        return hd
+                    except Exception:
+                        pass
+                return thumb
+            img = soup.find('img', class_='centred_resized') or soup.find('img', class_='main-image') \
+                  or soup.find('img', class_='pic') or soup.find('img', id='myImage') \
+                  or soup.find('img', id='main_image')
+            if img and img.get('src'):
+                return img['src']
+            return self._og(soup)
+        except Exception:
+            return None
+
+    def extract_pimpandhost(self, url):
+        try:
+            soup = self._soup(url)
+            wrapper = soup.find(class_='main-image-wrapper')
+            if wrapper and wrapper.get('data-src'):
+                return wrapper['data-src']
+            img = soup.find('img', class_='main-image') or soup.find('img', id='main-image')
+            if img and img.get('src'):
+                return self._clean_thumb(img['src'])
+            return self._og(soup)
+        except Exception:
+            return None
+
+    def extract_imagevenue(self, url):
+        try:
+            soup = self._soup(url)
+            img = soup.find('img', class_='card-img-top') or soup.find('img', id='main-image')
+            if img and img.get('src'):
+                return img['src']
+            # Large image heuristic
+            for candidate in soup.find_all('img'):
+                src = candidate.get('src', '')
+                if any(src.lower().endswith(e) for e in ('.jpg', '.jpeg', '.png', '.webp')):
+                    return src
+            return self._og(soup)
         except Exception:
             return None
 
     def extract_via_og_image(self, url):
-        """Generic fallback for unknown hosts."""
+        """Generic fallback."""
         try:
-            return self._og(self._get(url))
+            return self._og(self._soup(url))
         except Exception:
             return None
 

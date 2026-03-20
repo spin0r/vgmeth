@@ -100,14 +100,21 @@ def _vg_prefetch(sess):
 
 async def _vg_ensure_results(sess, up_to_msg_page: int):
     """Block until we have enough results to cover up_to_msg_page."""
+    deadline = asyncio.get_event_loop().time() + 25  # hard 25s timeout
     while sess.get('has_more', False):
         offsets = sess.get('page_offsets', [0])
         if len(offsets) > up_to_msg_page:
             break
-        # Wait if a prefetch is already running
+        if asyncio.get_event_loop().time() > deadline:
+            logger.warning("_vg_ensure_results timed out")
+            break
         if sess.get('fetching'):
-            while sess.get('fetching'):
-                await asyncio.sleep(0.05)
+            # wait for in-flight fetch, but don't spin forever
+            waited = 0
+            while sess.get('fetching') and waited < 20:
+                await asyncio.sleep(0.1)
+                waited += 0.1
+            sess['fetching'] = False  # force-clear if still stuck
             continue
         await _vg_fetch_next_api_page(sess)
 
@@ -166,7 +173,10 @@ async def handle_search_page(query, search_key: str, page: int):
         return
     sess = search_sessions[search_key]
     try:
-        await _vg_ensure_results(sess, page)
+        await asyncio.wait_for(_vg_ensure_results(sess, page), timeout=25)
+    except asyncio.TimeoutError:
+        logger.warning("handle_search_page timed out fetching results")
+    try:
         offsets = sess['page_offsets']
         if page - 1 >= len(offsets):
             await query.answer("No results on this page")
@@ -174,11 +184,13 @@ async def handle_search_page(query, search_key: str, page: int):
         text, _ = _build_vg_text(sess['query'], sess['results'], page, sess['total_msg_pages'], offsets)
         keyboard = build_search_keyboard(search_key, page, sess['total_msg_pages'])
         await query.edit_message_text(text, reply_markup=keyboard, disable_web_page_preview=True)
-        # Prefetch next API page in background
         _vg_prefetch(sess)
     except Exception as e:
         logger.error(f"Search page error: {e}")
-        await query.answer(f"Error: {str(e)[:50]}")
+        try:
+            await query.answer(f"Error: {str(e)[:50]}")
+        except Exception:
+            pass
 
 
 async def handle_sgen_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -318,22 +330,29 @@ async def handle_aps_search_page(query, search_key: str, page: int):
         return
     sess = aps_search_sessions[search_key]
     try:
-        results = await _aps_get_page(sess, page)
+        results = await asyncio.wait_for(_aps_get_page(sess, page), timeout=20)
         if not results:
             await query.answer("No results on this page")
             return
         text = _build_aps_text(sess['query'], results, page, sess['total_pages'])
         keyboard = _build_aps_keyboard(search_key, page, sess['total_pages'])
         await query.edit_message_text(text, reply_markup=keyboard, disable_web_page_preview=True)
-
-        # prefetch adjacent pages in background
         if page + 1 <= sess['total_pages'] and page + 1 not in sess.get('cache', {}):
             _aps_prefetch(sess, page + 1)
         if page - 1 >= 1 and page - 1 not in sess.get('cache', {}):
             _aps_prefetch(sess, page - 1)
+    except asyncio.TimeoutError:
+        logger.warning(f"APS page {page} timed out")
+        try:
+            await query.answer("Timed out, try again")
+        except Exception:
+            pass
     except Exception as e:
         logger.error(f"APS page error: {e}")
-        await query.answer(f"Error: {str(e)[:50]}")
+        try:
+            await query.answer(f"Error: {str(e)[:50]}")
+        except Exception:
+            pass
 
 
 async def handle_aps_command(update: Update, context: ContextTypes.DEFAULT_TYPE):

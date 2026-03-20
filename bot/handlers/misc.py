@@ -1,4 +1,5 @@
 """Misc handlers: start, help, list, button_callback."""
+import asyncio
 import logging
 from telegram import Update
 from telegram.ext import ContextTypes
@@ -58,24 +59,41 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     data = query.data
 
-    if data == "noop":
-        return
-    elif data.startswith("aps_"):
-        parts = data.split("_")
-        if len(parts) == 3:
-            await handle_aps_search_page(query, parts[1], int(parts[2]))
-    elif data.startswith("srch_"):
-        parts = data.split("_")
-        if len(parts) == 3:
-            await handle_search_page(query, parts[1], int(parts[2]))
-    elif data.startswith("thread_"):
-        parts = data.split("_")
-        if len(parts) >= 4 and parts[2] == "page":
-            await show_thread_posts(update, context, parts[1], int(parts[3]))
-    elif data.startswith("refresh_"):
-        parts = data.split("_")
-        if len(parts) >= 4:
-            await show_thread_posts(update, context, parts[1], int(parts[3]))
-    elif data.startswith("extract_all_"):
-        from .thread import extract_all_posts
-        await extract_all_posts(update, context, data.replace("extract_all_", ""))
+    try:
+        if data == "noop":
+            return
+        elif data.startswith("aps_"):
+            parts = data.split("_")
+            if len(parts) == 3:
+                await asyncio.wait_for(
+                    handle_aps_search_page(query, parts[1], int(parts[2])), timeout=25
+                )
+        elif data.startswith("srch_"):
+            parts = data.split("_")
+            if len(parts) == 3:
+                await asyncio.wait_for(
+                    handle_search_page(query, parts[1], int(parts[2])), timeout=25
+                )
+        elif data.startswith("thread_"):
+            parts = data.split("_")
+            if len(parts) >= 4 and parts[2] == "page":
+                await show_thread_posts(update, context, parts[1], int(parts[3]))
+        elif data.startswith("refresh_"):
+            parts = data.split("_")
+            if len(parts) >= 4:
+                await show_thread_posts(update, context, parts[1], int(parts[3]))
+        elif data.startswith("extract_all_"):
+            from .thread import extract_all_posts
+            await extract_all_posts(update, context, data.replace("extract_all_", ""))
+    except asyncio.TimeoutError:
+        logger.warning(f"button_callback timed out for data={data}")
+        try:
+            await query.answer("Timed out, please try again")
+        except Exception:
+            pass
+    except Exception as e:
+        logger.error(f"button_callback error for data={data}: {e}")
+        try:
+            await query.answer("Something went wrong")
+        except Exception:
+            pass
