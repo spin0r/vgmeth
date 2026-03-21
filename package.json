@@ -1,0 +1,17 @@
+{
+  "name": "vg-telegram-bot",
+  "version": "1.0.0",
+  "description": "ViperGirls Image Extractor Telegram Bot",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "telegraf": "^4.16.3",
+    "axios": "^1.7.2",
+    "cheerio": "^1.0.0",
+    "dotenv": "^16.4.5",
+    "form-data": "^4.0.0",
+    "p-limit": "^3.1.0"
+  }
+}

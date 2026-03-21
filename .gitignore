@@ -1,21 +1,13 @@
-__pycache__/
-*.py[cod]
-*$py.class
-*.so
-.Python
-env/
-venv/
-ENV/
-build/
-dist/
-*.egg-info/
+# Dependencies
+node_modules/
+
+# Environment
 .env
-cookies.txt
-*.txt
-*.json
-*.html
-images/
-test_*.py
-!requirements.txt
-!.env.example
+
+# Logs
+*.log
+npm-debug.log*
+
+# OS
 .DS_Store
+Thumbs.db
