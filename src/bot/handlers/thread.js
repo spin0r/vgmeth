@@ -213,7 +213,14 @@ async function extractAllPosts(ctx, threadId) {
   );
 }
 
-async function extractAndUpload(ctx, msg, links, downloader, title = null) {
+async function extractAndUpload(
+  ctx,
+  msg,
+  links,
+  downloader,
+  title = null,
+  sourceUrl = null,
+) {
   const total = links.length;
   const urlResults = {};
   let completed = 0;
@@ -251,6 +258,16 @@ async function extractAndUpload(ctx, msg, links, downloader, title = null) {
     .sort((a, b) => a - b)
     .map((i) => urlResults[i]);
   if (!directUrls.length) {
+    if (sourceUrl && title) {
+      const titleLine = `\`${title}\`\n\n`;
+      return ctx.telegram.editMessageText(
+        msg.chat.id,
+        msg.message_id,
+        null,
+        `${titleLine}Images: 0/${total}\nExpires: N/A\n\nLink: \`${sourceUrl}\``,
+        { parse_mode: "Markdown" },
+      );
+    }
     return ctx.telegram.editMessageText(
       msg.chat.id,
       msg.message_id,
@@ -271,11 +288,14 @@ async function extractAndUpload(ctx, msg, links, downloader, title = null) {
 
   if (result.success) {
     const titleLine = title ? `\`${title}\`\n\n` : "";
+    const commands = title
+      ? `\`\`\`\n/send ${title}\n/dl ${result.url}\`\`\``
+      : `\`/dl ${result.url}\``;
     await ctx.telegram.editMessageText(
       msg.chat.id,
       msg.message_id,
       null,
-      `${titleLine}Images: ${directUrls.length}/${total}\nExpires: 24h\n\nLink: \`${result.url}\``,
+      `${titleLine}Images: ${directUrls.length}/${total}\nExpires: 24h\n\nLink: \`${result.url}\`\n\n${commands}`,
       { parse_mode: "Markdown" },
     );
   } else {

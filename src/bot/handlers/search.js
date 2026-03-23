@@ -202,7 +202,14 @@ async function handleSgenCommand(ctx) {
       null,
       `Extracting ${allLinks.length} images...`,
     );
-    await extractAndUpload(ctx, msg, allLinks, downloader, threadTitle);
+    await extractAndUpload(
+      ctx,
+      msg,
+      allLinks,
+      downloader,
+      threadTitle,
+      threadUrl,
+    );
   } catch (e) {
     await ctx.telegram.editMessageText(
       msg.chat.id,
@@ -389,6 +396,7 @@ async function handleApsCommand(ctx) {
       links,
       new ViperGirlsDownloader(),
       postTitle,
+      postUrl,
     );
   } catch (e) {
     await ctx.telegram.editMessageText(
