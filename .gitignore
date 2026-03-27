@@ -11,3 +11,8 @@ npm-debug.log*
 # OS
 .DS_Store
 Thumbs.db
+
+# Test and debug files
+test_*.js
+*_debug.html
+test_*.py

@@ -191,7 +191,14 @@ class ImageHostExtractor {
 
   async extractTurboimagehost(url) {
     try {
-      const html = await this._get(url);
+      const html = await this._get(url, {
+        headers: {
+          Accept:
+            "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+          "Accept-Language": "en-US,en;q=0.5",
+          Referer: "https://turboimagehost.com/",
+        },
+      });
       const $ = this._load(html);
       const img = $("img#imageid, img.centred_resized, img.main-image")
         .first()

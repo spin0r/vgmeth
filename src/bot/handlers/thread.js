@@ -223,6 +223,7 @@ async function extractAndUpload(
 ) {
   const total = links.length;
   const urlResults = {};
+  const hostCounts = {};
   let completed = 0;
 
   // Process in batches of CONCURRENCY
@@ -233,9 +234,18 @@ async function extractAndUpload(
   for (const chunk of chunks) {
     const results = await Promise.allSettled(
       chunk.map((link, ci) =>
-        downloader.extractor
-          .extractDirectUrl(link)
-          .then((u) => ({ i: completed + ci, u })),
+        downloader.extractor.extractDirectUrl(link).then((u) => {
+          // Track which host was used
+          if (u) {
+            for (const host of require("../../core/hosts").IMAGE_HOSTS) {
+              if (link.includes(host)) {
+                hostCounts[host] = (hostCounts[host] || 0) + 1;
+                break;
+              }
+            }
+          }
+          return { i: completed + ci, u };
+        }),
       ),
     );
     for (const r of results) {
@@ -257,14 +267,25 @@ async function extractAndUpload(
     .map(Number)
     .sort((a, b) => a - b)
     .map((i) => urlResults[i]);
+
+  // Build service list
+  const services = Object.entries(hostCounts)
+    .sort((a, b) => b[1] - a[1])
+    .map(([host, count]) => {
+      const shortName = host.split(".")[0];
+      return count > 1 ? `${shortName}(${count})` : shortName;
+    })
+    .join(", ");
+
   if (!directUrls.length) {
     if (sourceUrl && title) {
       const titleLine = `\`${title}\`\n\n`;
+      const serviceLine = services ? `Service: ${services}\n` : "";
       return ctx.telegram.editMessageText(
         msg.chat.id,
         msg.message_id,
         null,
-        `${titleLine}Images: 0/${total}\nExpires: N/A\n\nLink: \`${sourceUrl}\``,
+        `${titleLine}Images: 0/${total}\nExpires: N/A\n${serviceLine}Source: \`${sourceUrl}\``,
         { parse_mode: "Markdown" },
       );
     }
@@ -288,6 +309,8 @@ async function extractAndUpload(
 
   if (result.success) {
     const titleLine = title ? `\`${title}\`\n\n` : "";
+    const serviceLine = services ? `Service: ${services}\n` : "";
+    const sourceLine = sourceUrl ? `Source: \`${sourceUrl}\`\n` : "";
     const commands = title
       ? `\`\`\`\n/send ${title}\n/dl ${result.url}\`\`\``
       : `\`/dl ${result.url}\``;
@@ -295,7 +318,7 @@ async function extractAndUpload(
       msg.chat.id,
       msg.message_id,
       null,
-      `${titleLine}Images: ${directUrls.length}/${total}\nExpires: 24h\n\nLink: \`${result.url}\`\n\n${commands}`,
+      `${titleLine}Images: ${directUrls.length}/${total}\nExpires: 24h\n${serviceLine}${sourceLine}\nLink: \`${result.url}\`\n\n${commands}`,
       { parse_mode: "Markdown" },
     );
   } else {
