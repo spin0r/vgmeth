@@ -304,8 +304,8 @@ async function extractAndUpload(
     `Uploading ${directUrls.length} URLs...`,
   );
   const content = directUrls.join("\n");
-  let result = await uploadToPaste(content, 1, "pb");
-  if (!result.success) result = await uploadToPaste(content, 1, "shz");
+  let result = await uploadToPaste(content, 7, "pb");
+  if (!result.success) result = await uploadToPaste(content, 7, "shz");
 
   if (result.success) {
     const titleLine = title ? `\`${title}\`\n\n` : "";
@@ -314,12 +314,19 @@ async function extractAndUpload(
     const commands = title
       ? `\`\`\`\n/send ${title}\n/dl ${result.url}\`\`\``
       : `\`/dl ${result.url}\``;
+      
+    const topUrls = directUrls
+      .slice(0, 5)
+      .map((url) => url.replace(/_/g, "\\_").replace(/\*/g, "\\*"))
+      .join("\n");
+    const previewLine = topUrls ? `\n\n${topUrls}` : "";
+
     await ctx.telegram.editMessageText(
       msg.chat.id,
       msg.message_id,
       null,
-      `${titleLine}Images: ${directUrls.length}/${total}\nExpires: 24h\n${serviceLine}${sourceLine}\nLink: \`${result.url}\`\n\n${commands}`,
-      { parse_mode: "Markdown" },
+      `${titleLine}Images: ${directUrls.length}/${total}\nExpires: 7 days\n${serviceLine}${sourceLine}\nLink: \`${result.url}\`\n\n${commands}${previewLine}`,
+      { parse_mode: "Markdown", disable_web_page_preview: true },
     );
   } else {
     await ctx.telegram.editMessageText(

@@ -15,7 +15,11 @@ async function start(ctx) {
       "/list - Show stored threads\n" +
       "/v <query> - Search ViperGirls Hardcore forum\n" +
       "/a <query> - Search AdultPhotoSets.best\n" +
-      "/genxxxxxx - Extract & upload a post (24h expiry)\n\n" +
+      "/genxxxxxx - Extract & upload a post (7d expiry)\n" +
+      "/imx <pb_url> - Rehost a paste of URLs to IMX\n\n" +
+      "IMX Features:\n" +
+      "• Send a photo to upload to IMX\n" +
+      "• Send imx.to links to extract direct URLs\n\n" +
       "Just paste a thread URL to begin.",
   );
 }
@@ -28,6 +32,10 @@ async function helpCommand(ctx) {
       "3. Tap any /genxxxxxx — extracts & uploads to paste\n" +
       "4. Get a link (expires 24h)\n\n" +
       "Or use /v <query> to search, then tap /sgenxxxxxx to extract directly.\n\n" +
+      "IMX Upload:\n" +
+      "• Send a photo → uploads to IMX\n" +
+      "• Send imx.to/i/xxx links → extracts direct URLs\n" +
+      "• /imx <pb_url> → rehosts image list on IMX\n\n" +
       "Supported image hosts:\n" +
       "imx.to · imagebam · pixhost · imgbox · vipr.im\n" +
       "postimg · imagetwist · turboimagehost · imgur",

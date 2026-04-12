@@ -14,6 +14,11 @@ const {
   apsSearchCommand,
   handleApsCommand,
 } = require("./bot/handlers/search");
+const {
+  handleImxLinks,
+  handlePbUrl,
+  handlePhotoUpload,
+} = require("./bot/handlers/imx");
 
 function createBot(token) {
   const bot = new Telegraf(token);
@@ -23,14 +28,23 @@ function createBot(token) {
   bot.command("list", listThreads);
   bot.command("v", searchCommand);
   bot.command("a", apsSearchCommand);
+  bot.command("imx", handlePbUrl);
 
   // Dynamic /genXXXXXX, /sgenXXXXXX, /apsXXXXXX commands
   bot.hears(/^\/sgen([a-f0-9]{6})/, handleSgenCommand);
   bot.hears(/^\/aps([a-f0-9]{6})/, handleApsCommand);
   bot.hears(/^\/gen([a-f0-9]{6})/, handleGenCommand);
 
+  // IMX-specific text handlers (must be before generic text handler)
+  bot.hears(/imx\.to\/i\//, handleImxLinks);
+  bot.hears(/pb\.dotrhelvetican\.workers\.dev/, handlePbUrl);
+
   // Plain text (thread URLs)
   bot.on("text", handleUrl);
+
+  // Photo & image document uploads → IMX
+  bot.on("photo", handlePhotoUpload);
+  bot.on("document", handlePhotoUpload);
 
   // Inline keyboard callbacks
   bot.on("callback_query", buttonCallback);
