@@ -163,7 +163,7 @@ async function showThreadPosts(ctx, threadId, page) {
 }
 
 async function handleGenCommand(ctx) {
-  const postId = ctx.message.text.trim().replace("/gen", "");
+  const postId = (ctx.match && ctx.match[1]) || ctx.message.text.trim().replace(/^\/gen/, "").replace(/@\S+/, "").trim();
   if (!postLinks.has(postId)) {
     return ctx.reply("Invalid post ID");
   }

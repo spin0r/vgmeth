@@ -16,3 +16,6 @@ Thumbs.db
 test_*.js
 *_debug.html
 test_*.py
+
+# Persisted state
+data/

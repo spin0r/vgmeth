@@ -97,6 +97,14 @@ async function searchCommand(ctx) {
       }
     }
 
+    // Pre-populate sgenLinks for ALL results so IDs never appear expired
+    for (const r of allResults) {
+      const prefix = r.prefix ? `[${r.prefix}] ` : "";
+      const title = prefix + r.title;
+      const sId = md5(r.url).slice(0, 6);
+      sgenLinks.set(sId, { url: r.url, title });
+    }
+
     const searchKey = md5(queryText).slice(0, 8);
     const offsets = computeOffsets(allResults, queryText);
     const totalMsgPages = Math.max(1, offsets.length);
@@ -173,7 +181,25 @@ async function handleSearchPage(ctx, searchKey, page) {
 }
 
 async function handleSgenCommand(ctx) {
-  const sgenId = ctx.message.text.trim().replace("/sgen", "");
+  // Use the regex capture group — ctx.message.text may contain @BotName suffix
+  const sgenId = (ctx.match && ctx.match[1]) || ctx.message.text.trim().replace(/^\/sgen/, "").replace(/@\S+/, "").trim();
+
+  if (!sgenLinks.has(sgenId)) {
+    // Fallback: try to recover from stored search sessions
+    for (const sess of searchSessions.values()) {
+      for (const r of sess.results) {
+        const prefix = r.prefix ? `[${r.prefix}] ` : "";
+        const title = prefix + r.title;
+        const id = md5(r.url).slice(0, 6);
+        if (id === sgenId) {
+          sgenLinks.set(id, { url: r.url, title });
+          break;
+        }
+      }
+      if (sgenLinks.has(sgenId)) break;
+    }
+  }
+
   if (!sgenLinks.has(sgenId)) {
     return ctx.reply("Invalid or expired sgen ID. Run /v again.");
   }
@@ -273,6 +299,9 @@ function buildApsKeyboard(searchKey, page, totalPages) {
     buttons.push(
       Markup.button.callback("Next ▶", `aps_${searchKey}_${page + 1}`),
     );
+  buttons.push(
+    Markup.button.callback("🔄", `aps_ref_${searchKey}_${page}`),
+  );
   return buttons.length ? Markup.inlineKeyboard([buttons]) : null;
 }
 
@@ -292,6 +321,12 @@ async function apsSearchCommand(ctx) {
         null,
         `No results for: ${queryText}`,
       );
+    }
+
+    // Pre-populate apsLinks for ALL results so IDs never appear expired
+    for (const r of allResults) {
+      const aId = md5(r.url).slice(0, 6);
+      apsLinks.set(aId, { url: r.url, title: r.title });
     }
 
     const searchKey = md5(queryText.toLowerCase()).slice(0, 8);
@@ -363,7 +398,22 @@ async function handleApsSearchPage(ctx, searchKey, page) {
 }
 
 async function handleApsCommand(ctx) {
-  const apsId = ctx.message.text.trim().replace("/aps", "");
+  const apsId = (ctx.match && ctx.match[1]) || ctx.message.text.trim().replace(/^\/aps/, "").replace(/@\S+/, "").trim();
+
+  if (!apsLinks.has(apsId)) {
+    // Fallback: try to recover from stored APS sessions
+    for (const sess of apsSearchSessions.values()) {
+      for (const r of sess.results) {
+        const id = md5(r.url).slice(0, 6);
+        if (id === apsId) {
+          apsLinks.set(id, { url: r.url, title: r.title });
+          break;
+        }
+      }
+      if (apsLinks.has(apsId)) break;
+    }
+  }
+
   if (!apsLinks.has(apsId)) {
     return ctx.reply("Invalid or expired ID. Run /a again.");
   }
@@ -408,11 +458,87 @@ async function handleApsCommand(ctx) {
   }
 }
 
+async function handleSearchRefresh(ctx, searchKey, page) {
+  if (!searchSessions.has(searchKey)) {
+    return ctx.answerCbQuery("Session expired, run /v again");
+  }
+  const sess = searchSessions.get(searchKey);
+
+  // Re-populate ALL sgenLinks from stored results
+  for (const r of sess.results) {
+    const prefix = r.prefix ? `[${r.prefix}] ` : "";
+    const title = prefix + r.title;
+    const sId = md5(r.url).slice(0, 6);
+    sgenLinks.set(sId, { url: r.url, title });
+  }
+
+  const offsets = sess.page_offsets;
+  const safePage = Math.min(page, sess.total_msg_pages);
+
+  try {
+    const [text] = buildVgText(
+      sess.query,
+      sess.results,
+      safePage,
+      sess.total_msg_pages,
+      offsets,
+    );
+    const keyboard = buildSearchKeyboard(searchKey, safePage, sess.total_msg_pages);
+    await ctx.editMessageText(text, {
+      reply_markup: keyboard?.reply_markup,
+      disable_web_page_preview: true,
+    });
+    await ctx.answerCbQuery("✅ Refreshed");
+  } catch (e) {
+    try {
+      await ctx.answerCbQuery(`Error: ${e.message.slice(0, 50)}`);
+    } catch {}
+  }
+}
+
+async function handleApsSearchRefresh(ctx, searchKey, page) {
+  if (!apsSearchSessions.has(searchKey)) {
+    return ctx.answerCbQuery("Session expired, run /a again");
+  }
+  const sess = apsSearchSessions.get(searchKey);
+
+  // Re-populate ALL apsLinks from stored results
+  for (const r of sess.results) {
+    const aId = md5(r.url).slice(0, 6);
+    apsLinks.set(aId, { url: r.url, title: r.title });
+  }
+
+  const offsets = sess.page_offsets;
+  const safePage = Math.min(page, sess.total_msg_pages);
+
+  try {
+    const [text] = buildApsText(
+      sess.query,
+      sess.results,
+      safePage,
+      sess.total_msg_pages,
+      offsets,
+    );
+    const keyboard = buildApsKeyboard(searchKey, safePage, sess.total_msg_pages);
+    await ctx.editMessageText(text, {
+      reply_markup: keyboard?.reply_markup,
+      disable_web_page_preview: true,
+    });
+    await ctx.answerCbQuery("✅ Refreshed");
+  } catch (e) {
+    try {
+      await ctx.answerCbQuery(`Error: ${e.message.slice(0, 50)}`);
+    } catch {}
+  }
+}
+
 module.exports = {
   searchCommand,
   handleSearchPage,
+  handleSearchRefresh,
   handleSgenCommand,
   apsSearchCommand,
   handleApsSearchPage,
+  handleApsSearchRefresh,
   handleApsCommand,
 };

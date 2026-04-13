@@ -27,6 +27,9 @@ function buildSearchKeyboard(searchKey, page, totalPages) {
     buttons.push(
       Markup.button.callback("Next ▶", `srch_${searchKey}_${page + 1}`),
     );
+  buttons.push(
+    Markup.button.callback("🔄", `srch_ref_${searchKey}_${page}`),
+  );
   return buttons.length ? Markup.inlineKeyboard([buttons]) : null;
 }
 

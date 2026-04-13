@@ -2,7 +2,7 @@
 
 const { storedThreads } = require("../state");
 const { showThreadPosts } = require("./thread");
-const { handleSearchPage, handleApsSearchPage } = require("./search");
+const { handleSearchPage, handleSearchRefresh, handleApsSearchPage, handleApsSearchRefresh } = require("./search");
 const { extractAllPosts } = require("./thread");
 
 async function start(ctx) {
@@ -62,11 +62,33 @@ async function buttonCallback(ctx) {
   try {
     if (data === "noop") return;
 
-    if (data.startsWith("aps_")) {
+    if (data.startsWith("aps_ref_")) {
+      // aps_ref_<searchKey>_<page>
+      const parts = data.split("_");
+      if (parts.length === 4) {
+        return Promise.race([
+          handleApsSearchRefresh(ctx, parts[2], parseInt(parts[3])),
+          new Promise((_, rej) =>
+            setTimeout(() => rej(new Error("timeout")), 25000),
+          ),
+        ]);
+      }
+    } else if (data.startsWith("aps_")) {
       const parts = data.split("_");
       if (parts.length === 3) {
         return Promise.race([
           handleApsSearchPage(ctx, parts[1], parseInt(parts[2])),
+          new Promise((_, rej) =>
+            setTimeout(() => rej(new Error("timeout")), 25000),
+          ),
+        ]);
+      }
+    } else if (data.startsWith("srch_ref_")) {
+      // srch_ref_<searchKey>_<page>
+      const parts = data.split("_");
+      if (parts.length === 4) {
+        return Promise.race([
+          handleSearchRefresh(ctx, parts[2], parseInt(parts[3])),
           new Promise((_, rej) =>
             setTimeout(() => rej(new Error("timeout")), 25000),
           ),
