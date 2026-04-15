@@ -409,6 +409,48 @@ class AdultPhotoSetsScraper {
     return all;
   }
 
+  async getTagResultsFromUrl(tagUrl) {
+    /**Fetch all results from a tag URL directly without extracting tag name.*/
+    // Normalize URL - remove trailing slash
+    const baseUrl = tagUrl.replace(/\/$/, "");
+
+    const fetchPage = async (n) => {
+      const url = n === 1 ? baseUrl : `${baseUrl}/page/${n}/`;
+      const html = await this._get(url);
+      if (!html) return [[], 0];
+      const $ = cheerio.load(html);
+      const results = [];
+      $("article.story").each((_, el) => {
+        const h2 = $(el).find("h2.title");
+        const link = h2.find("a").first();
+        if (!link.length) return;
+        const catDiv = $(el).find("div.category");
+        results.push({
+          title: link.text().trim(),
+          url: link.attr("href") || "",
+          category: catDiv.length ? catDiv.text().trim() : "",
+        });
+      });
+      let total = 1;
+      const nav = $("div.navigation div.pages");
+      if (nav.length) {
+        const nums = [...nav.html().matchAll(/\/page\/(\d+)\//g)].map((m) =>
+          parseInt(m[1]),
+        );
+        if (nums.length) total = Math.max(...nums);
+      }
+      return [results, total];
+    };
+
+    const [first, totalPages] = await fetchPage(1);
+    const all = [...first];
+    for (let page = 2; page <= totalPages; page++) {
+      const [more] = await fetchPage(page);
+      if (more.length) all.push(...more);
+    }
+    return all;
+  }
+
   async getPostLinks(postUrl) {
     const html = await this._get(postUrl);
     if (!html) return [];

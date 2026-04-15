@@ -182,7 +182,13 @@ async function handleSearchPage(ctx, searchKey, page) {
 
 async function handleSgenCommand(ctx) {
   // Use the regex capture group — ctx.message.text may contain @BotName suffix
-  const sgenId = (ctx.match && ctx.match[1]) || ctx.message.text.trim().replace(/^\/sgen/, "").replace(/@\S+/, "").trim();
+  const sgenId =
+    (ctx.match && ctx.match[1]) ||
+    ctx.message.text
+      .trim()
+      .replace(/^\/sgen/, "")
+      .replace(/@\S+/, "")
+      .trim();
 
   if (!sgenLinks.has(sgenId)) {
     // Fallback: try to recover from stored search sessions
@@ -299,21 +305,37 @@ function buildApsKeyboard(searchKey, page, totalPages) {
     buttons.push(
       Markup.button.callback("Next ▶", `aps_${searchKey}_${page + 1}`),
     );
-  buttons.push(
-    Markup.button.callback("🔄", `aps_ref_${searchKey}_${page}`),
-  );
+  buttons.push(Markup.button.callback("🔄", `aps_ref_${searchKey}_${page}`));
   return buttons.length ? Markup.inlineKeyboard([buttons]) : null;
 }
 
 async function apsSearchCommand(ctx) {
   const queryText = ctx.message.text.split(" ").slice(1).join(" ").trim();
   if (!queryText)
-    return ctx.reply("Usage: /a <query>\nExample: /a blake blossom");
+    return ctx.reply(
+      "Usage: /a <query or URL>\nExample: /a blake blossom\nOr: /a https://adultphotosets.best/tags/Eve%20Sweet/",
+    );
 
   const msg = await ctx.reply(`Searching APS: ${queryText}...`);
   try {
     const scraper = new AdultPhotoSetsScraper();
-    const allResults = await scraper.searchAll(queryText);
+    let allResults;
+
+    // Check if input is a tag URL
+    if (queryText.includes("adultphotosets.best/tags/")) {
+      // Scrape directly from the URL
+      await ctx.telegram.editMessageText(
+        msg.chat.id,
+        msg.message_id,
+        null,
+        `Fetching from URL...`,
+      );
+      allResults = await scraper.getTagResultsFromUrl(queryText);
+    } else {
+      // Regular search
+      allResults = await scraper.searchAll(queryText);
+    }
+
     if (!allResults.length) {
       return ctx.telegram.editMessageText(
         msg.chat.id,
@@ -398,7 +420,13 @@ async function handleApsSearchPage(ctx, searchKey, page) {
 }
 
 async function handleApsCommand(ctx) {
-  const apsId = (ctx.match && ctx.match[1]) || ctx.message.text.trim().replace(/^\/aps/, "").replace(/@\S+/, "").trim();
+  const apsId =
+    (ctx.match && ctx.match[1]) ||
+    ctx.message.text
+      .trim()
+      .replace(/^\/aps/, "")
+      .replace(/@\S+/, "")
+      .trim();
 
   if (!apsLinks.has(apsId)) {
     // Fallback: try to recover from stored APS sessions
@@ -483,7 +511,11 @@ async function handleSearchRefresh(ctx, searchKey, page) {
       sess.total_msg_pages,
       offsets,
     );
-    const keyboard = buildSearchKeyboard(searchKey, safePage, sess.total_msg_pages);
+    const keyboard = buildSearchKeyboard(
+      searchKey,
+      safePage,
+      sess.total_msg_pages,
+    );
     await ctx.editMessageText(text, {
       reply_markup: keyboard?.reply_markup,
       disable_web_page_preview: true,
@@ -519,7 +551,11 @@ async function handleApsSearchRefresh(ctx, searchKey, page) {
       sess.total_msg_pages,
       offsets,
     );
-    const keyboard = buildApsKeyboard(searchKey, safePage, sess.total_msg_pages);
+    const keyboard = buildApsKeyboard(
+      searchKey,
+      safePage,
+      sess.total_msg_pages,
+    );
     await ctx.editMessageText(text, {
       reply_markup: keyboard?.reply_markup,
       disable_web_page_preview: true,
