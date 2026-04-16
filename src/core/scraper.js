@@ -117,7 +117,10 @@ class ViperGirlsDownloader {
     return [structured, totalPages];
   }
 
-  async searchForum(query, forumId = 304) {
+  async searchForum(query, forumIds = [302, 303, 304]) {
+    // Support both single forumId (number) and multiple forumIds (array)
+    const forums = Array.isArray(forumIds) ? forumIds : [forumIds];
+
     const params = {
       do: "process",
       q: query,
@@ -125,10 +128,11 @@ class ViperGirlsDownloader {
       s: "",
       securitytoken: "guest",
       contenttype: "vBForum_Post",
-      "forumchoice[]": String(forumId),
+      "forumchoice[]": forums.map(String),
       childforums: "1",
       exactname: "1",
     };
+
     try {
       const res = await this.session.get("https://viper.to/search.php", {
         params,
@@ -173,6 +177,10 @@ class ViperGirlsDownloader {
       let href = titleTag.attr("href") || "";
       if (href && !href.startsWith("http"))
         href = "https://viper.to/" + href.replace(/^\//, "");
+      
+      // Normalize URL by stripping session tokens and highlights
+      // Thread urls look like: "https://viper.to/threads/16140685-Eve-Sweet?s=4bb1e..."
+      href = href.replace(/\?.*$/, "");
       const prefixTag = $(el).find('span[id^="thread_prefix_"]').first();
       const prefix = prefixTag.length
         ? prefixTag
@@ -191,6 +199,89 @@ class ViperGirlsDownloader {
           else if (t.toLowerCase().startsWith("views:"))
             views = t.split(":")[1].trim();
         });
+
+      // Extract date/time information from "Started by" label
+      let dateText = "";
+      let timestamp = 0;
+
+      // Look for the "Started by" span with date info
+      const labelSpan = $(el).find("span.label").first();
+      if (labelSpan.length) {
+        const labelText = labelSpan.text().trim();
+        dateText = labelText;
+
+        // Check for title attribute with date (e.g., "Started by Califa on 28th December 2025 09:03")
+        const titleAttr = labelSpan.find("a").attr("title");
+        if (titleAttr) {
+          const titleMatch = titleAttr.match(
+            /on\s+(\d{1,2})(?:st|nd|rd|th)\s+(\w+)\s+(\d{4})\s+(\d{2}):(\d{2})/i,
+          );
+          if (titleMatch) {
+            const [, day, monthName, year, hour, minute] = titleMatch;
+            const months = {
+              january: 0,
+              february: 1,
+              march: 2,
+              april: 3,
+              may: 4,
+              june: 5,
+              july: 6,
+              august: 7,
+              september: 8,
+              october: 9,
+              november: 10,
+              december: 11,
+            };
+            const month = months[monthName.toLowerCase()];
+            if (month !== undefined) {
+              const date = new Date(
+                parseInt(year),
+                month,
+                parseInt(day),
+                parseInt(hour),
+                parseInt(minute),
+              );
+              timestamp = date.getTime() / 1000;
+            }
+          }
+        }
+
+        // Fallback: parse from label text (e.g., "28th December 2025 09:03")
+        if (!timestamp) {
+          const textMatch = labelText.match(
+            /(\d{1,2})(?:st|nd|rd|th)\s+(\w+)\s+(\d{4})\s+(\d{2}):(\d{2})/i,
+          );
+          if (textMatch) {
+            const [, day, monthName, year, hour, minute] = textMatch;
+            const months = {
+              january: 0,
+              february: 1,
+              march: 2,
+              april: 3,
+              may: 4,
+              june: 5,
+              july: 6,
+              august: 7,
+              september: 8,
+              october: 9,
+              november: 10,
+              december: 11,
+            };
+            const month = months[monthName.toLowerCase()];
+            if (month !== undefined) {
+              const date = new Date(
+                parseInt(year),
+                month,
+                parseInt(day),
+                parseInt(hour),
+                parseInt(minute),
+              );
+              timestamp = date.getTime() / 1000;
+            }
+          }
+        }
+      }
+
       results.push({
         title: titleTag.text().trim(),
         prefix,
@@ -198,8 +289,13 @@ class ViperGirlsDownloader {
         author: authorTag.length ? authorTag.text().trim() : "",
         replies,
         views,
+        dateText,
+        timestamp,
       });
     });
+
+    // Sort results by timestamp (newest first)
+    results.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
 
     let totalPages = 1,
       perPage = 50;

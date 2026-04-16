@@ -25,6 +25,20 @@ function md5(str) {
 //  VG Search helpers
 // ------------------------------------------------------------------ //
 
+function getVgDateStr(r) {
+  if (r.timestamp) {
+    const d = new Date(r.timestamp * 1000);
+    const day = String(d.getDate()).padStart(2, '0');
+    const month = String(d.getMonth() + 1).padStart(2, '0');
+    const year = d.getFullYear();
+    return ` [${day}/${month}/${year}]`;
+  } else if (r.dateText) {
+    const m = r.dateText.match(/(\d{1,2}(?:st|nd|rd|th)?\s+[A-Za-z]+\s+\d{4})/);
+    if (m) return ` [${m[1]}]`;
+  }
+  return "";
+}
+
 function buildVgText(query, allResults, msgPage, totalMsgPages, pageOffsets) {
   const start = pageOffsets[msgPage - 1];
   const header = `Search: ${query}\nPage ${msgPage}/${totalMsgPages}\n\n`;
@@ -36,7 +50,8 @@ function buildVgText(query, allResults, msgPage, totalMsgPages, pageOffsets) {
     const title = prefix + r.title;
     const sgenId = md5(r.url).slice(0, 6);
     sgenLinks.set(sgenId, { url: r.url, title });
-    const entry = `${idx + 1}. ${title}\n/sgen${sgenId}\n\n`;
+    const dateStr = getVgDateStr(r);
+    const entry = `${idx + 1}. ${title}${dateStr}\n/sgen${sgenId}\n\n`;
     if (text.length + entry.length > TELEGRAM_LIMIT) break;
     text += entry;
     idx++;
@@ -50,16 +65,21 @@ function computeOffsets(allResults, query) {
   let idx = 0;
   while (idx < allResults.length) {
     let text = HEADER;
+    const pageStart = idx;
     while (idx < allResults.length) {
       const r = allResults[idx];
       const prefix = r.prefix ? `[${r.prefix}] ` : "";
       const sgenId = md5(r.url).slice(0, 6);
-      const entry = `${idx + 1}. ${prefix}${r.title}\n/sgen${sgenId}\n\n`;
+      const dateStr = getVgDateStr(r);
+      const entry = `${idx + 1}. ${prefix}${r.title}${dateStr}\n/sgen${sgenId}\n\n`;
       if (text.length + entry.length > TELEGRAM_LIMIT) break;
       text += entry;
       idx++;
     }
-    if (idx < allResults.length) offsets.push(idx);
+    // Add offset for next page if there are more results and we processed at least one item
+    if (idx < allResults.length) {
+      offsets.push(idx);
+    }
   }
   return offsets;
 }
@@ -72,9 +92,43 @@ async function searchCommand(ctx) {
   const msg = await ctx.reply(`Searching: ${queryText}...`);
   try {
     const downloader = new ViperGirlsDownloader();
-    const [results, searchid, totalPages, perPage] =
-      await downloader.searchForum(queryText, 304);
-    if (!results.length) {
+    // Search sequentially with mandatory 16s flood-control delays between each!
+    const targetForums = [302, 303, 304];
+    const allResults = [];
+    const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+    for (let i = 0; i < targetForums.length; i++) {
+      if (i > 0) {
+        await ctx.telegram.editMessageText(
+          msg.chat.id,
+          msg.message_id,
+          null,
+          `Searching forum ${targetForums[i]}... (Waiting 16s for flood limit)`,
+        );
+        await sleep(16000);
+      } else {
+        await ctx.telegram.editMessageText(
+          msg.chat.id,
+          msg.message_id,
+          null,
+          `Searching forum ${targetForums[i]}...`,
+        );
+      }
+
+      const [res, searchid, totalPages, perPage] = await downloader.searchForum(queryText, [targetForums[i]]);
+      if (res.length) allResults.push(...res);
+
+      for (let apiPage = 2; apiPage <= totalPages; apiPage++) {
+        try {
+          const [more] = await downloader.searchForumPage(searchid, apiPage, perPage);
+          if (more.length) allResults.push(...more);
+        } catch {
+          break;
+        }
+      }
+    }
+
+    if (!allResults.length) {
       return ctx.telegram.editMessageText(
         msg.chat.id,
         msg.message_id,
@@ -83,19 +137,10 @@ async function searchCommand(ctx) {
       );
     }
 
-    const allResults = [...results];
-    for (let apiPage = 2; apiPage <= totalPages; apiPage++) {
-      try {
-        const [more] = await downloader.searchForumPage(
-          searchid,
-          apiPage,
-          perPage,
-        );
-        if (more.length) allResults.push(...more);
-      } catch {
-        break;
-      }
-    }
+
+
+    // Sort all results by timestamp (newest first)
+    allResults.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
 
     // Pre-populate sgenLinks for ALL results so IDs never appear expired
     for (const r of allResults) {
@@ -105,16 +150,29 @@ async function searchCommand(ctx) {
       sgenLinks.set(sId, { url: r.url, title });
     }
 
+    // Save all results strictly in a .txt file alongside the JSON
+    const fs = require("fs");
+    const path = require("path");
+    const safeQuery = queryText.replace(/[^a-zA-Z0-9]/g, "_");
+    const txtPath = path.join(__dirname, "..", "..", "..", "data", `search_vg_${safeQuery}.txt`);
+    let rawOutput = `VG Search: ${queryText}\nTotal Unique Results: ${allResults.length}\n\n`;
+    allResults.forEach((r, idx) => {
+      const prefix = r.prefix ? `[${r.prefix}] ` : "";
+      const sId = md5(r.url).slice(0, 6);
+      rawOutput += `${idx + 1}. ${prefix}${r.title}${getVgDateStr(r)}\nID: /sgen${sId}\nURL: ${r.url}\n\n`;
+    });
+    fs.writeFileSync(txtPath, rawOutput, "utf8");
+
     const searchKey = md5(queryText).slice(0, 8);
     const offsets = computeOffsets(allResults, queryText);
     const totalMsgPages = Math.max(1, offsets.length);
 
     const sess = {
       query: queryText,
-      searchid,
-      api_total_pages: totalPages,
-      per_page: perPage,
-      next_api_page: totalPages + 1,
+      searchid: null,
+      api_total_pages: 1,
+      per_page: 50,
+      next_api_page: 2,
       has_more: false,
       fetching: false,
       results: allResults,
@@ -280,6 +338,7 @@ function computeApsOffsets(allResults, query) {
   let idx = 0;
   while (idx < allResults.length) {
     let text = HEADER;
+    const pageStart = idx;
     while (idx < allResults.length) {
       const r = allResults[idx];
       const apsId = md5(r.url).slice(0, 6);
@@ -289,7 +348,10 @@ function computeApsOffsets(allResults, query) {
       text += entry;
       idx++;
     }
-    if (idx < allResults.length) offsets.push(idx);
+    // Add offset for next page if there are more results
+    if (idx < allResults.length) {
+      offsets.push(idx);
+    }
   }
   return offsets;
 }
@@ -350,6 +412,19 @@ async function apsSearchCommand(ctx) {
       const aId = md5(r.url).slice(0, 6);
       apsLinks.set(aId, { url: r.url, title: r.title });
     }
+
+    // Save all results strictly in a .txt file alongside the JSON
+    const fs = require("fs");
+    const path = require("path");
+    const safeQuery = queryText.replace(/[^a-zA-Z0-9]/g, "_");
+    const txtPath = path.join(__dirname, "..", "..", "..", "data", `search_aps_${safeQuery}.txt`);
+    let rawOutput = `APS Search: ${queryText}\nTotal Unique Results: ${allResults.length}\n\n`;
+    allResults.forEach((r, idx) => {
+      const cat = r.category ? ` [${r.category}]` : "";
+      const aId = md5(r.url).slice(0, 6);
+      rawOutput += `${idx + 1}. ${r.title}${cat}\nID: /aps${aId}\nURL: ${r.url}\n\n`;
+    });
+    fs.writeFileSync(txtPath, rawOutput, "utf8");
 
     const searchKey = md5(queryText.toLowerCase()).slice(0, 8);
     const offsets = computeApsOffsets(allResults, queryText);
